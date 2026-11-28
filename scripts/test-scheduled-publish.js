@@ -363,7 +363,7 @@ const fixedNow = new Date("2026-05-05T08:00:00+08:00").getTime();
   assert.strictEqual(rebuilt.data.descOverrideApplied, true);
   assert.ok(rebuilt.data.platformRulesApplied);
   const bjhText = buildPlatformVideoTextDetailed("百家号", rebuilt.data);
-  assert.strictEqual(bjhText.description, `${bjhDesc} #民间故事`);
+  assert.strictEqual(bjhText.description, `${bjhDesc} #民间故事#`);
   assert.ok(!bjhText.description.includes("济公J04"));
   assert.ok(!bjhText.description.includes("济公断案"));
 
@@ -433,7 +433,7 @@ const fixedNow = new Date("2026-05-05T08:00:00+08:00").getTime();
   assert.strictEqual(legacyBjh.data.originalStatement, undefined);
   assert.strictEqual(
     buildPlatformVideoTextDetailed("百家号", legacyBjh.data).description,
-    "旧标题，旧简介内容 #旧标签"
+    "旧标题，旧简介内容 #旧标签#"
   );
 })();
 
