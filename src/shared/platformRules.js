@@ -66,8 +66,9 @@ export const PLATFORM_RULES = Object.freeze({
   百家号: Object.freeze({
     code: "bjh",
     titleMax: null, // 真机 2026-11-25 确认：百家号新版视频页无独立标题框，只有 50 字「作品描述」；「百家号标题」覆盖列作为作品描述第一句
-    descMax: 50, // 真机 2026-11-25 确认：作品描述计数器上限 50 字（含拼接进去的标题与 #话题）
-    tagMax: null, // 不按固定个数硬裁，受 50 字 descMax 约束（放不下则丢话题）
+    descMax: 50, // 真机 2026-11-28 确认：作品描述计数器上限 50 字（不计空格，含拼接进去的标题与 #话题#）
+    tagMax: 4, // 真机 2026-11-28 确认：最多取 4 个 #话题#，话题串总字数（不计空格）不超过 20 字
+    tagBudgetMax: 20, // 话题串字数预算（不计空格，单个话题占 字数+2）
     coverRatios: Object.freeze([]),
     usesCombinedDescription: true,
     hasSeparateTitle: false,
@@ -151,6 +152,11 @@ export function isTruncatePunctuation(ch) {
 /** 按 Array.from 计字数（汉字、ASCII、常见 emoji 均计 1） */
 export function countChars(text) {
   return Array.from(String(text == null ? "" : text)).length;
+}
+
+/** 百家号计数器口径：按 Array.from 计字且不计空白字符（空格 / 制表 / 换行等） */
+export function countBjhChars(text) {
+  return Array.from(String(text == null ? "" : text).replace(/\s+/g, "")).length;
 }
 
 /** 按码点安全取前 n 字预览（避免切碎 emoji 代理对） */
@@ -300,7 +306,7 @@ export function truncateTextByPunctuation(text, maxLen) {
 const HASHTAG_STOP_CLASS =
   "\\s#，。！？、；：,.!?;:「」『』“”‘’'\"（）()【】\\[\\]{}〔〕《》〈〉〖〗｛｝…—–―｜|/\\\\~～·•・@＠<>";
 const INLINE_HASHTAG_RE = new RegExp(
-  `#(?!\\uFE0F?\\u20E3)([^${HASHTAG_STOP_CLASS}]+)(?:\\[话题\\]#)?`,
+  `#(?!\\uFE0F?\\u20E3)([^${HASHTAG_STOP_CLASS}]+)(?:\\[话题\\]#|#(?=[${HASHTAG_STOP_CLASS}]|$))?`,
   "g"
 );
 const HASHTAG_STOP_CHAR_RE = new RegExp(`[${HASHTAG_STOP_CLASS}]`);
@@ -332,6 +338,7 @@ function joinBodyChunks(left, right) {
 /**
  * 从简介正文中拆出内联 #话题：
  * - `#` 出现在任意位置都视为话题起点（支持 `。#减脂`、`正文#话题`、`#减脂#健身#干货` 连写）；
+ * - 同时识别 `#话题` 与 `#话题#`（尾部闭合 `#` 后紧跟空白/标点/下一个 `#`/串尾时一并剥离，不留孤立 `#`）；
  * - 话题词在遇到空白、下一个 `#` 或中英文标点时结束；
  * - 兼容平台话题胶囊式写法 `#话题[话题]#`；
  * - 空话题（单独 `#` 或 `#` 后紧跟空白/标点/`#`）不算话题。
@@ -620,9 +627,135 @@ function joinBjhTitleAndBody(titleText, bodyText) {
   return `${t}${sep}${b}`;
 }
 
-/** 百家号作品描述按上限截断，并保证 ≤ 上限的标题部分始终完整保留 */
+/** 截取恰好包含至多 limit 个非空字符的前缀（不拆碎 UTF-16 代理对，不保留尾部空白） */
+function sliceBjhNonSpaceChars(text, limit) {
+  const chars = Array.from(String(text == null ? "" : text));
+  const cap = Math.max(0, Math.floor(Number(limit)));
+  if (cap === 0) return "";
+  let nonSpace = 0;
+  let end = 0;
+  for (let i = 0; i < chars.length; i++) {
+    if (!/\s/.test(chars[i])) {
+      nonSpace += 1;
+      if (nonSpace === cap) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (nonSpace < cap) {
+    return chars.join("").trimEnd();
+  }
+  return chars.slice(0, end).join("");
+}
+
+/**
+ * 百家号专用标点截断（按 countBjhChars 不计空白统计字数，其余规则与 truncateTextByPunctuation 一致）：
+ * - 在不计空白的 limit 内优先于最后一个标点处截断，去掉尾部标点，不加省略号；
+ * - 若截后长度少于 limit / 2 或找不到标点，则硬截到 limit 个非空字符。
+ */
+function truncateBjhTextByPunctuation(text, maxLen) {
+  const raw = String(text == null ? "" : text);
+  const chars = Array.from(raw);
+  const originalLength = countBjhChars(raw);
+  if (maxLen == null || !Number.isFinite(Number(maxLen))) {
+    return {
+      text: raw,
+      truncated: false,
+      mode: "none",
+      originalLength,
+      finalLength: originalLength,
+    };
+  }
+  const limit = Math.max(0, Math.floor(Number(maxLen)));
+  if (limit === 0) {
+    return {
+      text: "",
+      truncated: originalLength > 0,
+      mode: originalLength > 0 ? "empty" : "none",
+      originalLength,
+      finalLength: 0,
+    };
+  }
+  if (originalLength <= limit) {
+    return {
+      text: raw,
+      truncated: false,
+      mode: "none",
+      originalLength,
+      finalLength: originalLength,
+    };
+  }
+
+  let nonSpaceCount = 0;
+  let cutEnd = 0;
+  for (let i = 0; i < chars.length; i++) {
+    if (!/\s/.test(chars[i])) {
+      nonSpaceCount += 1;
+      if (nonSpaceCount === limit) {
+        cutEnd = i + 1;
+        break;
+      }
+    }
+  }
+
+  const minPunctLen = limit / 2;
+  const within = chars.slice(0, cutEnd);
+
+  // 恰好停在标点/空白前：视为标点句界截断
+  if (cutEnd < chars.length && isTruncatePunctuation(chars[cutEnd])) {
+    const trimmed = trimTrailingPunctuationChars(within);
+    const trimmedText = trimmed.join("");
+    const trimmedLen = countBjhChars(trimmedText);
+    if (trimmedLen >= minPunctLen) {
+      return {
+        text: trimmedText,
+        truncated: true,
+        mode: "punctuation",
+        originalLength,
+        finalLength: trimmedLen,
+      };
+    }
+  }
+
+  // 在上限内找最后一个标点
+  let lastPunctIdx = -1;
+  for (let i = within.length - 1; i >= 0; i--) {
+    if (isTruncatePunctuation(within[i])) {
+      lastPunctIdx = i;
+      break;
+    }
+  }
+
+  if (lastPunctIdx >= 0) {
+    const candidate = trimTrailingPunctuationChars(within.slice(0, lastPunctIdx));
+    const candidateText = candidate.join("");
+    const candidateLen = countBjhChars(candidateText);
+    if (candidateLen >= minPunctLen) {
+      return {
+        text: candidateText,
+        truncated: true,
+        mode: "punctuation",
+        originalLength,
+        finalLength: candidateLen,
+      };
+    }
+  }
+
+  // 找不到标点或按标点截后少于上限一半 → 硬截，不加省略号
+  const hardText = within.join("");
+  return {
+    text: hardText,
+    truncated: true,
+    mode: "hard",
+    originalLength,
+    finalLength: countBjhChars(hardText),
+  };
+}
+
+/** 百家号作品描述按上限（不计空格）截断，并保证 ≤ 上限的标题部分始终完整保留 */
 function truncateBjhTextPreservingTitle(fullText, titleText, descLimit) {
-  const origLen = countChars(fullText);
+  const origLen = countBjhChars(fullText);
   if (descLimit == null || origLen <= descLimit) {
     return {
       text: fullText,
@@ -631,12 +764,23 @@ function truncateBjhTextPreservingTitle(fullText, titleText, descLimit) {
       finalLength: origLen,
     };
   }
+  const limit = Math.max(0, Math.floor(Number(descLimit)));
   const t = String(titleText || "");
-  const tLen = countChars(t);
+  const tLen = countBjhChars(t);
   if (!t || !fullText.startsWith(t)) {
-    return truncateTextByPunctuation(fullText, descLimit);
+    return truncateBjhTextByPunctuation(fullText, limit);
   }
-  if (tLen >= descLimit) {
+  if (tLen > limit) {
+    // 标题自身超过正文预算 → 只截标题至预算内，绝不突破 50 字总上限
+    const titleRes = truncateBjhTextByPunctuation(t, limit);
+    return {
+      text: titleRes.text,
+      truncated: true,
+      originalLength: origLen,
+      finalLength: titleRes.finalLength,
+    };
+  }
+  if (tLen === limit) {
     return {
       text: t,
       truncated: true,
@@ -644,12 +788,12 @@ function truncateBjhTextPreservingTitle(fullText, titleText, descLimit) {
       finalLength: tLen,
     };
   }
-  const res = truncateTextByPunctuation(fullText, descLimit);
+  const res = truncateBjhTextByPunctuation(fullText, limit);
   if (res.text.startsWith(t)) {
     return res;
   }
   // 标点截断落在了标题内部或裁掉了标题末尾标点 → 完整保留标题
-  if (tLen >= descLimit / 2) {
+  if (tLen >= limit / 2) {
     return {
       text: t,
       truncated: true,
@@ -657,12 +801,12 @@ function truncateBjhTextPreservingTitle(fullText, titleText, descLimit) {
       finalLength: tLen,
     };
   }
-  const hard = Array.from(fullText).slice(0, descLimit).join("");
+  const hard = sliceBjhNonSpaceChars(fullText, limit);
   return {
     text: hard,
     truncated: true,
     originalLength: origLen,
-    finalLength: countChars(hard),
+    finalLength: countBjhChars(hard),
   };
 }
 
@@ -841,291 +985,114 @@ export function applyPlatformPublishRules(platform, input = {}, options = {}) {
   let ksFillText = description;
 
   if (canonical === "百家号") {
-    // 百家号新版视频发布页无独立标题框，只有 50 字「作品描述」：
-    // 1) 若填了「百家号简介」覆盖（descByPlatform）→ 直接用它（不拼标题）；
-    // 2) 否则 = 百家号标题（覆盖或通用标题）+ 「，」+ 通用简介正文，整体按 50 字用标点截断规则截
-    //    （标题必须完整保留；标题自身超 50 则只截标题）；
-    // 3) 话题按 S17 规则识别，仅在 50 字内放得下时保留，放不下就丢话题。
+    // 百家号新版视频发布页无独立标题框，只有 50 字「作品描述」（真机 2026-11-28 确认）：
+    // 1) 来源文本：有「百家号简介」覆盖用覆盖文本；否则 joinBjhTitleAndBody(title, baseDesc)；
+    // 2) 剥离正文中内联话题（同时支持 #xx 与 #xx#），与外部标签合并去重，按顺序最多取 4 个；
+    // 3) 话题优先预算：统一格式化为 `#a# #b#`，不计空格总字数 ≤ 20（超预算从末尾逐个丢弃并记 trim_tags）；
+    // 4) 正文预算 = 50 - 话题串字数（不计空格），按标点截断（无覆盖时尽量保留标题完整）；
+    // 5) 最终以单空格拼接正文与话题串（空格不计入计数器）。
     const descLimit = rule.descMax;
-    const formatTagsStr = (list) => list.map((t) => `#${t}`).join(" ");
+    const bjhTagMax = rule.tagMax != null ? rule.tagMax : 4;
+    const bjhTagBudget = rule.tagBudgetMax != null ? rule.tagBudgetMax : 20;
+    const formatBjhTagsStr = (list) => list.map((t) => `#${t}#`).join(" ");
+
+    let sourceBody = "";
+    let inlineTags = [];
+    let effectiveTitle = "";
+    let titleHadInlineTags = false;
 
     if (hasBjhDescOverride) {
       const extracted = extractInlineHashtags(effectiveOverrideDesc);
-      const inlineSet = new Set(extracted.inlineTags);
-      const allTagNames = dedupeTagList([extracted.inlineTags, keptTags]);
-      const extraTagsNatural = allTagNames.filter((t) => !inlineSet.has(t));
-      const extraTagsNaturalStr = formatTagsStr(extraTagsNatural);
-      const naturalCombined = [effectiveOverrideDesc, extraTagsNaturalStr]
-        .filter(Boolean)
-        .join(" ");
+      sourceBody = extracted.body;
+      inlineTags = extracted.inlineTags;
+    } else {
+      const titleExt = extractInlineHashtags(title);
+      const descExt = extractInlineHashtags(baseDesc);
+      effectiveTitle = titleExt.body;
+      titleHadInlineTags = titleExt.inlineTags.length > 0;
+      sourceBody = joinBjhTitleAndBody(effectiveTitle, descExt.body);
+      inlineTags = dedupeTagList([titleExt.inlineTags, descExt.inlineTags]);
+    }
 
-      if (descLimit == null || countChars(naturalCombined) <= descLimit) {
-        bodyDescription = effectiveOverrideDesc;
-        keptTags = allTagNames;
-        combinedDescription = naturalCombined;
-      } else if (countChars(effectiveOverrideDesc) <= descLimit) {
-        // 覆盖简介本身 ≤ 50：完整保留覆盖简介，仅追加 50 字内放得下的外部话题
-        const remaining = effectiveOverrideDesc
-          ? Math.max(0, descLimit - countChars(effectiveOverrideDesc) - 1)
-          : descLimit;
-        const { kept: keptExtra, droppedByLength } = selectTagsWithinBudget(
-          extraTagsNatural,
-          { tagMax: rule.tagMax, maxTagsBudget: remaining }
-        );
-        bodyDescription = effectiveOverrideDesc;
-        keptTags = dedupeTagList([extracted.inlineTags, keptExtra]);
-        combinedDescription = [effectiveOverrideDesc, formatTagsStr(keptExtra)]
-          .filter(Boolean)
-          .join(" ");
-        if (droppedByLength.length > 0) {
-          adjustments.push(
-            makeAdjustment({
-              platform: canonical,
-              field: "tags",
-              action: "trim_tags",
-              limit: descLimit,
-              originalLength: allTagNames.length,
-              finalLength: keptTags.length,
-              droppedTags: droppedByLength,
-              reason: `标签总长超出简介上限 ${descLimit} 字`,
-            })
-          );
-        }
-      } else {
-        // 覆盖简介本身 > 50：剥离内联话题后按标点截断正文至 ≤ 50，剩余空间放得下的话题才保留
-        const bodySource = extracted.body;
-        const bodyRes = truncateTextByPunctuation(bodySource, descLimit);
-        const remaining = bodyRes.text
-          ? Math.max(0, descLimit - countChars(bodyRes.text) - 1)
-          : descLimit;
-        const { kept: workingTags, droppedByLength } = selectTagsWithinBudget(
-          allTagNames,
-          { tagMax: rule.tagMax, maxTagsBudget: remaining }
-        );
-        bodyDescription = bodyRes.text;
-        keptTags = workingTags;
-        combinedDescription = [bodyDescription, formatTagsStr(workingTags)]
-          .filter(Boolean)
-          .join(" ");
-        if (droppedByLength.length > 0) {
-          adjustments.push(
-            makeAdjustment({
-              platform: canonical,
-              field: "tags",
-              action: "trim_tags",
-              limit: descLimit,
-              originalLength: allTagNames.length,
-              finalLength: keptTags.length,
-              droppedTags: droppedByLength,
-              reason: `标签总长超出简介上限 ${descLimit} 字`,
-            })
-          );
-        }
-        if (bodyRes.truncated) {
-          adjustments.push(
-            makeAdjustment({
-              platform: canonical,
-              field: "description",
-              action: "truncate",
-              limit: descLimit,
-              originalLength: countChars(effectiveOverrideDesc),
-              finalLength: countChars(combinedDescription),
-              originalPreview: previewText(effectiveOverrideDesc, 18),
-              finalPreview: previewText(combinedDescription, 18),
-            })
-          );
-        }
+    const allTagNames = dedupeTagList([inlineTags, keptTags]);
+    const cappedTags = allTagNames.slice(0, bjhTagMax);
+    const droppedByLimit = allTagNames.slice(bjhTagMax);
+    const workingTags = cappedTags.slice();
+    const droppedByBudgetRev = [];
+    while (
+      workingTags.length > 0 &&
+      countBjhChars(formatBjhTagsStr(workingTags)) > bjhTagBudget
+    ) {
+      droppedByBudgetRev.push(workingTags.pop());
+    }
+    const droppedByBudget = droppedByBudgetRev.reverse();
+    const allDroppedTags = [...droppedByBudget, ...droppedByLimit];
+
+    if (allDroppedTags.length > 0) {
+      const reason =
+        droppedByBudget.length > 0 && droppedByLimit.length > 0
+          ? `超出标签上限 ${bjhTagMax} 个且话题串超出预算 ${bjhTagBudget} 字`
+          : droppedByBudget.length > 0
+          ? `话题串超出预算 ${bjhTagBudget} 字`
+          : `上限 ${bjhTagMax} 个`;
+      adjustments.push(
+        makeAdjustment({
+          platform: canonical,
+          field: "tags",
+          action: "trim_tags",
+          limit: droppedByLimit.length > 0 ? bjhTagMax : bjhTagBudget,
+          originalLength: allTagNames.length,
+          finalLength: workingTags.length,
+          droppedTags: allDroppedTags,
+          reason,
+        })
+      );
+    }
+
+    const finalTagsStr = formatBjhTagsStr(workingTags);
+    const finalTagsLen = countBjhChars(finalTagsStr);
+    const bodyBudget =
+      descLimit != null ? Math.max(0, descLimit - finalTagsLen) : null;
+
+    const bodyRes = hasBjhDescOverride
+      ? truncateBjhTextByPunctuation(sourceBody, bodyBudget)
+      : truncateBjhTextPreservingTitle(sourceBody, effectiveTitle, bodyBudget);
+
+    bodyDescription = bodyRes.text;
+    keptTags = workingTags;
+    combinedDescription = [bodyDescription, finalTagsStr]
+      .filter(Boolean)
+      .join(" ");
+    ksFillText = combinedDescription;
+
+    // 无覆盖且标题含内联话题或标题自身超正文预算被截短时，同步更新 title 以保持二次调用严格幂等；
+    // 有覆盖时绝不改写 title，确保各入口 7 天查重与账本标题一致。
+    if (!hasBjhDescOverride) {
+      if (titleHadInlineTags) {
+        title = sanitizeTitle(effectiveTitle);
       }
-      // 发布记录/账本标题保持用户标题（分平台标题覆盖 > 通用标题 > 现有回退），
-      // 作品描述只作为写入页面文本，绝不覆盖 title，确保各入口 7 天查重与账本一致
-      ksFillText = combinedDescription;
-    } else if (descLimit != null && title && countChars(title) > descLimit) {
-      // 标题自身超 50：只截标题（不拼通用简介正文），剩余空间放得下的话题才保留
-      const descExtracted = extractInlineHashtags(baseDesc);
-      const origTitle = title;
-      const origNatural = joinBjhTitleAndBody(origTitle, baseDesc);
-      const titleRes = truncateTextByPunctuation(origTitle, descLimit);
-      title = titleRes.text;
+      if (
+        effectiveTitle &&
+        bodyDescription &&
+        !collapseText(bodyDescription).startsWith(collapseText(effectiveTitle))
+      ) {
+        title = sanitizeTitle(bodyDescription);
+      }
+    }
 
-      const titleInlineTags = extractInlineHashtags(title).inlineTags;
-      const titleInlineSet = new Set(titleInlineTags);
-      const allTagNames = dedupeTagList([
-        titleInlineTags,
-        descExtracted.inlineTags,
-        keptTags,
-      ]);
-      const extraCandidates = allTagNames.filter(
-        (t) => !titleInlineSet.has(t)
-      );
-      const remaining = title
-        ? Math.max(0, descLimit - countChars(title) - 1)
-        : descLimit;
-      const { kept: keptExtra, droppedByLength } = selectTagsWithinBudget(
-        extraCandidates,
-        { tagMax: rule.tagMax, maxTagsBudget: remaining }
-      );
-      bodyDescription = title;
-      keptTags = dedupeTagList([titleInlineTags, keptExtra]);
-      combinedDescription = [bodyDescription, formatTagsStr(keptExtra)]
-        .filter(Boolean)
-        .join(" ");
-      ksFillText = combinedDescription;
-
+    if (bodyRes.truncated) {
       adjustments.push(
         makeAdjustment({
           platform: canonical,
           field: "description",
           action: "truncate",
           limit: descLimit,
-          originalLength: countChars(origNatural),
-          finalLength: countChars(combinedDescription),
-          originalPreview: previewText(origNatural, 18),
-          finalPreview: previewText(combinedDescription, 18),
+          originalLength: countBjhChars(sourceBody) + finalTagsLen,
+          finalLength: countBjhChars(combinedDescription),
+          originalPreview: previewText(sourceBody, 18),
+          finalPreview: previewText(bodyDescription, 18),
         })
       );
-      if (droppedByLength.length > 0) {
-        adjustments.push(
-          makeAdjustment({
-            platform: canonical,
-            field: "tags",
-            action: "trim_tags",
-            limit: descLimit,
-            originalLength: allTagNames.length,
-            finalLength: keptTags.length,
-            droppedTags: droppedByLength,
-            reason: `标签总长超出简介上限 ${descLimit} 字`,
-          })
-        );
-      }
-    } else {
-      // 标题 ≤ 50（或无标题）：标题 + 「，」 + 通用简介正文，整体按 50 字截断且完整保留标题
-      const naturalBody = joinBjhTitleAndBody(title, baseDesc);
-      const naturalInlineTags = extractInlineHashtags(naturalBody).inlineTags;
-      const naturalInlineSet = new Set(naturalInlineTags);
-      const allTagNamesNatural = dedupeTagList([naturalInlineTags, keptTags]);
-      const extraTagsNatural = allTagNamesNatural.filter(
-        (t) => !naturalInlineSet.has(t)
-      );
-      const naturalCombined = [naturalBody, formatTagsStr(extraTagsNatural)]
-        .filter(Boolean)
-        .join(" ");
-
-      if (descLimit == null || countChars(naturalCombined) <= descLimit) {
-        bodyDescription = naturalBody;
-        keptTags = allTagNamesNatural;
-        combinedDescription = naturalCombined;
-      } else if (countChars(naturalBody) <= descLimit) {
-        // 组装文本本身 ≤ 50：保持正文与内联话题完整，仅追加 50 字内放得下的外部话题
-        const remaining = naturalBody
-          ? Math.max(0, descLimit - countChars(naturalBody) - 1)
-          : descLimit;
-        const { kept: keptExtra, droppedByLength } = selectTagsWithinBudget(
-          extraTagsNatural,
-          { tagMax: rule.tagMax, maxTagsBudget: remaining }
-        );
-        bodyDescription = naturalBody;
-        keptTags = dedupeTagList([naturalInlineTags, keptExtra]);
-        combinedDescription = [naturalBody, formatTagsStr(keptExtra)]
-          .filter(Boolean)
-          .join(" ");
-        if (droppedByLength.length > 0) {
-          adjustments.push(
-            makeAdjustment({
-              platform: canonical,
-              field: "tags",
-              action: "trim_tags",
-              limit: descLimit,
-              originalLength: allTagNamesNatural.length,
-              finalLength: keptTags.length,
-              droppedTags: droppedByLength,
-              reason: `标签总长超出简介上限 ${descLimit} 字`,
-            })
-          );
-        }
-      } else {
-        // 组装文本本身 > 50：只剥离简介部分的内联话题（不改动标题），按 50 字截断并完整保留标题，剩余空间放话题
-        const titleInlineTags = extractInlineHashtags(title).inlineTags;
-        const titleInlineSet = new Set(titleInlineTags);
-        let descBodyClean = "";
-        let descInlineTags = [];
-        if (title && baseDesc && baseDesc.startsWith(title)) {
-          const tailExt = extractInlineHashtags(baseDesc.slice(title.length));
-          const cleanTail = tailExt.body.replace(
-            /^[，。！？、；：,.!?;:\s]+$/,
-            ""
-          );
-          descBodyClean = joinBjhTitleAndBody(title, cleanTail);
-          descInlineTags = tailExt.inlineTags;
-        } else {
-          const descExt = extractInlineHashtags(baseDesc);
-          descBodyClean = joinBjhTitleAndBody(title, descExt.body);
-          descInlineTags = descExt.inlineTags;
-        }
-        const allTagNames = dedupeTagList([
-          titleInlineTags,
-          descInlineTags,
-          keptTags,
-        ]);
-        const extraCandidates = allTagNames.filter(
-          (t) => !titleInlineSet.has(t)
-        );
-        const truncRes = truncateBjhTextPreservingTitle(
-          descBodyClean,
-          title,
-          descLimit
-        );
-        const bodyFinal = truncRes.text;
-        const remaining = bodyFinal
-          ? Math.max(0, descLimit - countChars(bodyFinal) - 1)
-          : descLimit;
-        const { kept: keptExtra, droppedByLength } = selectTagsWithinBudget(
-          extraCandidates,
-          { tagMax: rule.tagMax, maxTagsBudget: remaining }
-        );
-        bodyDescription = bodyFinal;
-        keptTags = dedupeTagList([titleInlineTags, keptExtra]);
-        combinedDescription = [bodyDescription, formatTagsStr(keptExtra)]
-          .filter(Boolean)
-          .join(" ");
-
-        if (
-          title &&
-          bodyDescription &&
-          !collapseText(bodyDescription).startsWith(collapseText(title))
-        ) {
-          title = sanitizeTitle(bodyDescription);
-        }
-
-        if (droppedByLength.length > 0) {
-          adjustments.push(
-            makeAdjustment({
-              platform: canonical,
-              field: "tags",
-              action: "trim_tags",
-              limit: descLimit,
-              originalLength: allTagNames.length,
-              finalLength: keptTags.length,
-              droppedTags: droppedByLength,
-              reason: `标签总长超出简介上限 ${descLimit} 字`,
-            })
-          );
-        }
-        if (truncRes.truncated) {
-          adjustments.push(
-            makeAdjustment({
-              platform: canonical,
-              field: "description",
-              action: "truncate",
-              limit: descLimit,
-              originalLength: countChars(naturalBody),
-              finalLength: countChars(combinedDescription),
-              originalPreview: previewText(naturalBody, 18),
-              finalPreview: previewText(combinedDescription, 18),
-            })
-          );
-        }
-      }
-      ksFillText = combinedDescription;
     }
   } else if (rule.tagsInDescriptionBudget) {
     // 抖音 / 视频号 / 快手 / 小红书：#话题 与正文共享简介/描述上限
@@ -1502,7 +1469,10 @@ export function applyPlatformPublishRules(platform, input = {}, options = {}) {
     }
   }
 
-  const tagsText = keptTags.map((t) => `${tagPrefix}${t}`).join(" ");
+  const tagsText =
+    canonical === "百家号"
+      ? keptTags.map((t) => `#${t}#`).join(" ")
+      : keptTags.map((t) => `${tagPrefix}${t}`).join(" ");
   const summary = formatRuleAdjustmentsSummary(adjustments);
 
   if (logEnabled && adjustments.length > 0) {

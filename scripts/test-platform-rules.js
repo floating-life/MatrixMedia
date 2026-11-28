@@ -81,6 +81,8 @@ function testRuleTable() {
   assert.strictEqual(PLATFORM_RULES["抖音"].titleMax, 30);
   assert.strictEqual(PLATFORM_RULES["百家号"].titleMax, null);
   assert.strictEqual(PLATFORM_RULES["百家号"].descMax, 50);
+  assert.strictEqual(PLATFORM_RULES["百家号"].tagMax, 4);
+  assert.strictEqual(PLATFORM_RULES["百家号"].tagBudgetMax, 20);
   assert.strictEqual(PLATFORM_RULES["百家号"].hasSeparateTitle, false);
   assert.strictEqual(PLATFORM_RULES["百家号"].combinesTitleIntoDescription, true);
   assert.strictEqual(PLATFORM_RULES["百家号"].tagsInDescriptionBudget, true);
@@ -522,6 +524,25 @@ function testS17ReworkCases() {
   assert.deepStrictEqual(coalesced.inlineTags, ["美食"]);
   assert.deepStrictEqual(extractInlineHashtags(coalesced.body).inlineTags, []);
 
+  // S22：同时识别 #xx 与 #xx# 混合写法，不重复识别且不残留孤立 #
+  assert.deepStrictEqual(extractInlineHashtags("正文 #济公# #正能量#"), {
+    body: "正文",
+    inlineTags: ["济公", "正能量"],
+  });
+  assert.deepStrictEqual(extractInlineHashtags("正文 #济公# #道义 #济公"), {
+    body: "正文",
+    inlineTags: ["济公", "道义"],
+  });
+  assert.deepStrictEqual(extractInlineHashtags("正文 #济公##正能量#"), {
+    body: "正文",
+    inlineTags: ["济公", "正能量"],
+  });
+  assert.deepStrictEqual(extractInlineHashtags("#济公#，故事开始 #道义#"), {
+    body: "故事开始",
+    inlineTags: ["济公", "道义"],
+  });
+  assert.ok(!extractInlineHashtags("正文 #济公# #道义#").body.includes("#"));
+
   // B. Grok 实测用例 1：704 字、以 `#减脂，` 开头且中间无空格的简介 + 话题「健身」，快手标题「在家减脂」
   {
     const baseSentence = "今天分享在家就能做的无器械深蹲训练动作要领与呼吸节奏";
@@ -872,7 +893,106 @@ function testS17ReworkCases() {
       platformRulesApplied: createAppliedRuleSnapshot(baseR1),
     });
     assert.strictEqual(mutated.adjusted, true);
-    assert.ok(countChars(mutated.description) <= 50);
+    assert.ok(platformRules.countBjhChars(mutated.description) <= 50);
+  }
+
+  // G. S22 百家号 #xx# 格式 + 话题优先 50 字预算（不计空格）专项用例
+  {
+    const { countBjhChars } = platformRules;
+
+    // 计数口径验证：不计空格，真机样例 49 字符含 3 空格 → 46/50
+    const bjhSample49 = `${"字".repeat(32)}聘礼下了 #济公 #正能量 #道义`;
+    assert.strictEqual(countChars(bjhSample49), 49);
+    assert.strictEqual(countBjhChars(bjhSample49), 46);
+    assert.strictEqual(countBjhChars("#济公# #正能量# #道义# #民间故事#"), 19);
+
+    // G1. 无覆盖路径：4 个话题全保留，正文按 50-19=31 字截短并保留标题完整
+    const r4Tags = applyPlatformPublishRules("百家号", {
+      title: "济公断豆腐坊泼脏水",
+      description:
+        "黑心掌柜半夜往豆腐缸里泼脏水，结果被济公一眼识破当众拆穿真相，街坊邻居拍手叫好，掌柜灰溜溜认错",
+      tags: ["济公", "正能量", "道义", "民间故事"],
+    });
+    assert.strictEqual(r4Tags.adjusted, true);
+    assert.deepStrictEqual(r4Tags.tags, ["济公", "正能量", "道义", "民间故事"]);
+    assert.strictEqual(r4Tags.tagsText, "#济公# #正能量# #道义# #民间故事#");
+    assert.ok(
+      r4Tags.combinedDescription.endsWith(" #济公# #正能量# #道义# #民间故事#"),
+      `末尾应含 4 个 #xx# 话题: ${r4Tags.combinedDescription}`
+    );
+    assert.ok(r4Tags.combinedDescription.startsWith("济公断豆腐坊泼脏水"));
+    assert.ok(
+      countBjhChars(r4Tags.combinedDescription) <= 50,
+      `不计空格总字数应 <= 50，实际 ${countBjhChars(r4Tags.combinedDescription)}`
+    );
+    assert.ok(r4Tags.adjustments.some((a) => a.field === "description" && a.action === "truncate"));
+    assert.ok(!r4Tags.adjustments.some((a) => a.field === "tags"));
+
+    // G2. 话题超 20 字预算时从末尾逐个丢话题并记 trim_tags
+    const rTagBudget = applyPlatformPublishRules("百家号", {
+      title: "济公断案",
+      description: "黑心掌柜当众被拆穿",
+      tags: ["济公", "正能量", "民间故事", "中国传统文化"], // 4+5+6+8=23 > 20
+    });
+    assert.strictEqual(rTagBudget.adjusted, true);
+    assert.deepStrictEqual(rTagBudget.tags, ["济公", "正能量", "民间故事"]);
+    assert.ok(rTagBudget.combinedDescription.endsWith(" #济公# #正能量# #民间故事#"));
+    assert.ok(!rTagBudget.combinedDescription.includes("中国传统文化"));
+    assert.ok(countBjhChars(rTagBudget.tagsText) <= 20);
+    const budgetTagAdj = rTagBudget.adjustments.find(
+      (a) => a.field === "tags" && a.action === "trim_tags"
+    );
+    assert.ok(budgetTagAdj);
+    assert.deepStrictEqual(budgetTagAdj.droppedTags, ["中国传统文化"]);
+
+    // G3. 混合写法（#济公# 与 #道义）识别、去重且绝不变成 ##济公##
+    const rMixed = applyPlatformPublishRules("百家号", {
+      title: "济公断案",
+      description: "黑心掌柜往豆腐缸泼脏水 #济公# #道义",
+      tags: ["#济公#", "正能量", "道义"],
+    });
+    assert.strictEqual(rMixed.adjusted, false);
+    assert.deepStrictEqual(rMixed.tags, ["济公", "道义", "正能量"]);
+    assert.strictEqual(
+      rMixed.combinedDescription,
+      "济公断案，黑心掌柜往豆腐缸泼脏水 #济公# #道义# #正能量#"
+    );
+    assert.ok(!rMixed.combinedDescription.includes("##"));
+
+    // G4. 幂等：对 r4Tags / rMixed 二次调用结果一致，且将含 #xx# 的 combinedDescription 直接回灌也幂等
+    const r4Second = applyPlatformPublishRules("百家号", r4Tags);
+    assert.strictEqual(r4Second.adjusted, false);
+    assert.strictEqual(r4Second.combinedDescription, r4Tags.combinedDescription);
+    assert.strictEqual(r4Second.ksFillText, r4Tags.ksFillText);
+    assert.strictEqual(r4Second.bodyDescription, r4Tags.bodyDescription);
+    assert.deepStrictEqual(r4Second.tags, r4Tags.tags);
+
+    const rMixedFeedBack = applyPlatformPublishRules("百家号", {
+      title: rMixed.title,
+      description: rMixed.combinedDescription,
+      tags: rMixed.tags,
+    });
+    assert.strictEqual(rMixedFeedBack.adjusted, false);
+    assert.strictEqual(rMixedFeedBack.combinedDescription, rMixed.combinedDescription);
+    assert.ok(!rMixedFeedBack.combinedDescription.includes("##"));
+
+    // G5. 覆盖简介路径（hasBjhDescOverride）：不拼标题，话题优先占预算，正文按剩余预算截断
+    const rOverride = applyPlatformPublishRules("百家号", {
+      title: "绝不应该拼进描述的通用标题",
+      descByPlatform: {
+        bjh: "这场戏的看点是掌柜半夜往豆腐缸里泼脏水，济公当众拆穿，街坊邻居全都拍手叫好。 #济公#",
+      },
+      tags: ["正能量", "道义", "民间故事"],
+    });
+    assert.strictEqual(rOverride.adjusted, true);
+    assert.strictEqual(rOverride.title, "绝不应该拼进描述的通用标题");
+    assert.ok(!rOverride.combinedDescription.includes("绝不应该拼进描述的通用标题"));
+    assert.deepStrictEqual(rOverride.tags, ["济公", "正能量", "道义", "民间故事"]);
+    assert.ok(rOverride.combinedDescription.endsWith(" #济公# #正能量# #道义# #民间故事#"));
+    assert.ok(countBjhChars(rOverride.combinedDescription) <= 50);
+    const rOverride2 = applyPlatformPublishRules("百家号", rOverride);
+    assert.strictEqual(rOverride2.adjusted, false);
+    assert.strictEqual(rOverride2.combinedDescription, rOverride.combinedDescription);
   }
 
   console.log("✓ 3.5 S17 返修用例（话题识别/不丢正文/全平台幂等/B站保话题/Grok三组用例）通过");
@@ -1022,7 +1142,7 @@ function testCliAndHttpArgs() {
   const inhBjhRuled = platformRules.applyPlatformPublishRules(inhBjh.platform, inhBjh);
   assert.strictEqual(
     inhBjhRuled.combinedDescription,
-    "这场戏的看点是掌柜往豆腐缸里泼脏水，济公当众拆穿。 #民间故事"
+    "这场戏的看点是掌柜往豆腐缸里泼脏水，济公当众拆穿。 #民间故事#"
   );
   assert.strictEqual(inhBjhRuled.title, "济公断案");
   assert.strictEqual(
@@ -1182,32 +1302,45 @@ function testGuiLocalVideoPublish() {
   assert.ok(metaWarnings.some((w) => w.platform === "百家号"));
   assert.ok(metaWarnings.some((w) => w.platform === "快手"));
 
-  // 为百家号设置较短覆盖标题（加上简介+标签总长 ≤50 字）后，百家号不再触发预检告警
+  // 为百家号设置较短覆盖标题（加上简介+≤4 标签总长 ≤50 字）后，4 标签场景百家号不再触发预检告警
   state.form.description = "简短补充";
   state.setPlatformTitleOverride("百家号", "百家号合规首句");
-  const afterOverrideWarnings = comp.computed.metaRuleWarnings.call(state);
-  assert.ok(!afterOverrideWarnings.some((w) => w.platform === "百家号"));
+  state.bqTags = ["甲", "乙", "丙", "丁"];
+  const afterOverride4TagsWarnings = comp.computed.metaRuleWarnings.call(state);
+  assert.ok(!afterOverride4TagsWarnings.some((w) => w.platform === "百家号"));
 
-  // buildPlatformVideoPayload：百家号取覆盖标题作首句拼作品描述；抖音截断并携带 ruleAdjustments；空 coverPathH 不污染 publishOptions
-  const baseVideo = state.buildVideoPayload();
   const bjhNode = { id: "n-bjh", pt: "百家号", phone: "13800138000", url: "https://bjh" };
   const dyNode = { id: "n-dy", pt: "抖音", phone: "13800138000", url: "https://dy" };
   const ksNode = { id: "n-ks", pt: "快手", phone: "13800138000", url: "https://ks" };
 
+  const bjhPayload4Tags = state.buildPlatformVideoPayload(bjhNode, state.buildVideoPayload());
+  assert.strictEqual(bjhPayload4Tags.data.title, "百家号合规首句");
+  assert.strictEqual(bjhPayload4Tags.data.description, "百家号合规首句，简短补充");
+  assert.strictEqual(bjhPayload4Tags.data.ruleAdjustments, undefined);
+  assert.strictEqual(bjhPayload4Tags.data.titleByPlatform, undefined);
+  assert.ok(
+    bjhPayload4Tags.data.platformRulesApplied &&
+      bjhPayload4Tags.data.platformRulesApplied.platform === "百家号" &&
+      bjhPayload4Tags.data.platformRulesApplied.combinedDescription ===
+        "百家号合规首句，简短补充 #甲# #乙# #丙# #丁#"
+  );
+  assert.strictEqual(
+    Object.prototype.hasOwnProperty.call(bjhPayload4Tags.publishOptions, "coverPathH"),
+    false
+  );
+
+  // 5 个标签时，百家号/抖音/快手均最多保留前 4 个并记录 trim_tags
+  state.bqTags = ["甲", "乙", "丙", "丁", "戊"];
+  const baseVideo = state.buildVideoPayload();
   const bjhPayload = state.buildPlatformVideoPayload(bjhNode, baseVideo);
   assert.strictEqual(bjhPayload.data.title, "百家号合规首句");
   assert.strictEqual(bjhPayload.data.description, "百家号合规首句，简短补充");
-  assert.strictEqual(bjhPayload.data.ruleAdjustments, undefined);
-  assert.strictEqual(bjhPayload.data.titleByPlatform, undefined);
-  assert.ok(
-    bjhPayload.data.platformRulesApplied &&
-      bjhPayload.data.platformRulesApplied.platform === "百家号" &&
-      bjhPayload.data.platformRulesApplied.combinedDescription ===
-        "百家号合规首句，简短补充 #甲 #乙 #丙 #丁 #戊"
-  );
+  assert.deepStrictEqual(bjhPayload.data.tags, ["甲", "乙", "丙", "丁"]);
+  assert.ok(Array.isArray(bjhPayload.data.ruleAdjustments));
+  assert.ok(bjhPayload.data.ruleAdjustments.some((a) => a.field === "tags"));
   assert.strictEqual(
-    Object.prototype.hasOwnProperty.call(bjhPayload.publishOptions, "coverPathH"),
-    false
+    bjhPayload.data.platformRulesApplied.combinedDescription,
+    "百家号合规首句，简短补充 #甲# #乙# #丙# #丁#"
   );
 
   const dyPayload = state.buildPlatformVideoPayload(dyNode, baseVideo);
@@ -1247,7 +1380,7 @@ function testGuiLocalVideoPublish() {
   assert.strictEqual(repubBjhPayload.data.descOverrideApplied, true);
   assert.strictEqual(
     repubBjhPayload.data.platformRulesApplied.combinedDescription,
-    `${bjhDesc25} #民间故事`
+    `${bjhDesc25} #民间故事#`
   );
   assert.strictEqual(repubBjhPayload.data.title, "济公断案");
 
@@ -1778,9 +1911,12 @@ async function testPublishVideoAndMcpIntegration() {
     assert.ok(
       lastTaskPayload.data.platformRulesApplied &&
         lastTaskPayload.data.platformRulesApplied.platform === "百家号" &&
-        platformRules.countChars(
+        platformRules.countBjhChars(
           lastTaskPayload.data.platformRulesApplied.combinedDescription
-        ) <= 50
+        ) <= 50 &&
+        lastTaskPayload.data.platformRulesApplied.combinedDescription.endsWith(
+          " #济公# #民间故事#"
+        )
     );
     assert.ok(
       lastTaskPayload.data.platformRulesApplied.combinedDescription.startsWith(

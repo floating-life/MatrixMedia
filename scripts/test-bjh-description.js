@@ -62,17 +62,19 @@ const {
   applyPlatformPublishRules,
   createAppliedRuleSnapshot,
   countChars,
+  countBjhChars,
 } = platformRules;
 
 /* ------------------------------------------------------------------ *
- * 1. 作品描述组装：覆盖优先、标题完整、50 截断、话题放不下丢话题、emoji 计数、幂等
+ * 1. 作品描述组装：覆盖优先、标题完整、50 字（不计空格）话题优先截断、#xx# 格式、emoji 计数、幂等
  * ------------------------------------------------------------------ */
 function testBjhDescriptionAssembly() {
   // 1a. 规则表
   const bjhRule = PLATFORM_RULES["百家号"];
   assert.strictEqual(bjhRule.titleMax, null);
   assert.strictEqual(bjhRule.descMax, 50);
-  assert.strictEqual(bjhRule.tagMax, null);
+  assert.strictEqual(bjhRule.tagMax, 4);
+  assert.strictEqual(bjhRule.tagBudgetMax, 20);
   assert.strictEqual(bjhRule.hasSeparateTitle, false);
   assert.strictEqual(bjhRule.usesCombinedDescription, true);
   assert.strictEqual(bjhRule.combinesTitleIntoDescription, true);
@@ -90,7 +92,7 @@ function testBjhDescriptionAssembly() {
     });
     assert.strictEqual(r.adjusted, false);
     assert.strictEqual(r.title, "百家号标题也不该拼进去", "标题应保留分平台标题覆盖，不得被简介正文改写");
-    assert.strictEqual(r.combinedDescription, "百家号专属作品描述，全程高能反转 #济公");
+    assert.strictEqual(r.combinedDescription, "百家号专属作品描述，全程高能反转 #济公#");
     assert.ok(!r.combinedDescription.includes("通用标题"));
     assert.ok(!r.combinedDescription.includes("百家号标题"));
     // 幂等
@@ -100,9 +102,9 @@ function testBjhDescriptionAssembly() {
     assert.strictEqual(r2.combinedDescription, r.combinedDescription);
     assert.deepStrictEqual(r2.tags, r.tags);
 
-    // 覆盖简介本身接近 50 字 + 放不下的通用标签 → 覆盖简介完整保留，丢标签，标题保持通用标题
+    // 覆盖简介 45 字 + 外部话题「民间故事」（6 字）→ S22 话题优先：保留 #民间故事#，覆盖简介按 50-6=44 字截断，标题保持通用标题
     const ov46 = "这是一段刚好四十六个字的百家号专属简介覆盖内容用来测试覆盖优先并且不会被通用标签挤掉或截断";
-    assert.strictEqual(countChars(ov46), 45);
+    assert.strictEqual(countBjhChars(ov46), 45);
     const rKeepOv = applyPlatformPublishRules("百家号", {
       title: "通用标题",
       descByPlatform: { 百家号: ov46 },
@@ -110,14 +112,16 @@ function testBjhDescriptionAssembly() {
     });
     assert.strictEqual(rKeepOv.adjusted, true);
     assert.strictEqual(rKeepOv.title, "通用标题", "标题应保留通用标题，不得被简介正文改写");
-    assert.strictEqual(rKeepOv.combinedDescription, ov46);
-    assert.deepStrictEqual(rKeepOv.tags, []);
-    assert.ok(rKeepOv.adjustments.some((a) => a.field === "tags"));
+    assert.strictEqual(rKeepOv.bodyDescription, Array.from(ov46).slice(0, 44).join(""));
+    assert.strictEqual(rKeepOv.combinedDescription, `${rKeepOv.bodyDescription} #民间故事#`);
+    assert.strictEqual(countBjhChars(rKeepOv.combinedDescription), 50);
+    assert.deepStrictEqual(rKeepOv.tags, ["民间故事"]);
+    assert.ok(rKeepOv.adjustments.some((a) => a.field === "description"));
 
     // 覆盖简介本身超 50 字 → 按标点截断 ≤ 50，标题仍保持通用标题且严格幂等
     const ovLong =
       "这是超过五十个字的百家号专属作品描述第一句写得很长很长很长很长，后面多余的这一段内容超过五十上限会被截掉";
-    assert.ok(countChars(ovLong) > 50);
+    assert.ok(countBjhChars(ovLong) > 50);
     const rOvLong = applyPlatformPublishRules("百家号", {
       title: "通用标题",
       descByPlatform: { bjh: ovLong },
@@ -128,7 +132,7 @@ function testBjhDescriptionAssembly() {
       rOvLong.combinedDescription,
       "这是超过五十个字的百家号专属作品描述第一句写得很长很长很长很长"
     );
-    assert.ok(countChars(rOvLong.combinedDescription) <= 50);
+    assert.ok(countBjhChars(rOvLong.combinedDescription) <= 50);
     const rOvLong2 = applyPlatformPublishRules("百家号", rOvLong);
     assert.strictEqual(rOvLong2.adjusted, false);
     assert.strictEqual(rOvLong2.title, "通用标题");
@@ -147,7 +151,7 @@ function testBjhDescriptionAssembly() {
     assert.strictEqual(rLongTitleWithOv.title, over50UserTitle);
     assert.strictEqual(
       rLongTitleWithOv.combinedDescription,
-      "这场戏的看点是掌柜往豆腐缸里泼脏水，济公当众拆穿。 #民间故事"
+      "这场戏的看点是掌柜往豆腐缸里泼脏水，济公当众拆穿。 #民间故事#"
     );
     const rLongTitleWithOv2 = applyPlatformPublishRules("百家号", rLongTitleWithOv);
     assert.strictEqual(rLongTitleWithOv2.adjusted, false);
@@ -155,7 +159,7 @@ function testBjhDescriptionAssembly() {
     assert.strictEqual(rLongTitleWithOv2.combinedDescription, rLongTitleWithOv.combinedDescription);
   }
 
-  // 1c. 未填「百家号简介」覆盖：百家号标题（覆盖或通用）+ 「，」 + 通用简介正文
+  // 1c. 未填「百家号简介」覆盖：百家号标题（覆盖或通用）+ 「，」 + 通用简介正文 + #话题#
   {
     const r = applyPlatformPublishRules("百家号", {
       title: "通用标题",
@@ -166,9 +170,9 @@ function testBjhDescriptionAssembly() {
     assert.strictEqual(r.adjusted, false);
     assert.strictEqual(
       r.combinedDescription,
-      "济公断豆腐坊泼脏水，黑心掌柜往豆腐缸泼脏水，济公当众拆穿 #济公 #民间故事"
+      "济公断豆腐坊泼脏水，黑心掌柜往豆腐缸泼脏水，济公当众拆穿 #济公# #民间故事#"
     );
-    assert.ok(countChars(r.combinedDescription) <= 50);
+    assert.ok(countBjhChars(r.combinedDescription) <= 50);
 
     // 标题末尾已有标点（！）不重复加「，」
     const rPunctEnd = applyPlatformPublishRules("百家号", {
@@ -179,7 +183,7 @@ function testBjhDescriptionAssembly() {
     assert.ok(!rPunctEnd.combinedDescription.includes("！，"));
   }
 
-  // 1d. 标题必须完整保留 + 50 字标点截断
+  // 1d. 话题优先 + 标题完整保留 + 50 字（不计空格）标点截断
   {
     const title = "济公断豆腐坊泼脏水";
     const longDesc =
@@ -192,32 +196,36 @@ function testBjhDescriptionAssembly() {
     assert.strictEqual(r.adjusted, true);
     assert.ok(r.combinedDescription.startsWith(title), "标题必须完整保留在开头");
     assert.ok(
-      countChars(r.combinedDescription) <= 50,
-      `总长应 <= 50，实际 ${countChars(r.combinedDescription)}`
+      countBjhChars(r.combinedDescription) <= 50,
+      `不计空格总长应 <= 50，实际 ${countBjhChars(r.combinedDescription)}`
     );
-    // 截断后正文落在标点处（40 字），剩余 9 字空间可放下 #济公(3) + #民间故事(5) = 9 字；
-    // 若标题+正文占 42 字，剩余 7 字只能放下 #济公(3)，放不下 #民间故事(5)
+    // 话题串 #济公# #民间故事# 占 10 字，正文预算 40 字，刚好停在「真相」后标点处
     assert.strictEqual(
       r.bodyDescription,
       "济公断豆腐坊泼脏水，黑心掌柜半夜往豆腐缸里泼脏水，结果被济公一眼识破当众拆穿真相"
     );
+    assert.strictEqual(
+      r.combinedDescription,
+      "济公断豆腐坊泼脏水，黑心掌柜半夜往豆腐缸里泼脏水，结果被济公一眼识破当众拆穿真相 #济公# #民间故事#"
+    );
+    assert.strictEqual(countBjhChars(r.combinedDescription), 50);
 
-    const rDropSecondTag = applyPlatformPublishRules("百家号", {
+    // S22 话题优先：正文长于 40 字时，优先保留全部合法话题，按 50-10=40 预算截短正文
+    const rTopicPriority = applyPlatformPublishRules("百家号", {
       title: "济公断豆腐坊泼脏水",
       description:
         "黑心掌柜半夜偷偷往豆腐缸里泼脏水，结果被济公一眼识破当众拆穿真相，后面还有一大段很长的话超五十上限",
       tags: ["济公", "民间故事"],
     });
-    assert.strictEqual(rDropSecondTag.adjusted, true);
-    assert.ok(rDropSecondTag.combinedDescription.startsWith("济公断豆腐坊泼脏水"));
-    assert.ok(countChars(rDropSecondTag.combinedDescription) <= 50);
-    assert.deepStrictEqual(rDropSecondTag.tags, ["济公"]);
-    assert.ok(rDropSecondTag.combinedDescription.endsWith(" #济公"));
-    assert.ok(!rDropSecondTag.combinedDescription.includes("#民间故事"));
+    assert.strictEqual(rTopicPriority.adjusted, true);
+    assert.ok(rTopicPriority.combinedDescription.startsWith("济公断豆腐坊泼脏水"));
+    assert.ok(countBjhChars(rTopicPriority.combinedDescription) <= 50);
+    assert.deepStrictEqual(rTopicPriority.tags, ["济公", "民间故事"]);
+    assert.ok(rTopicPriority.combinedDescription.endsWith(" #济公# #民间故事#"));
 
-    // 标题 32 字且以「！」结尾 + 无标点正文超 50 → 绝不能裁掉标题末尾的「！」
+    // 标题 31 字且以「！」结尾 + 无标点正文超 50 → 绝不能裁掉标题末尾的「！」
     const longTitleBang = "这是一段三十二个字的完整标题并且以感叹号结尾必须一字不差保留！";
-    assert.strictEqual(countChars(longTitleBang), 31);
+    assert.strictEqual(countBjhChars(longTitleBang), 31);
     const rKeepBang = applyPlatformPublishRules("百家号", {
       title: longTitleBang,
       description: "后面是没有标点符号的三十个字正文内容测试不会误裁标题末尾的感叹号",
@@ -227,7 +235,7 @@ function testBjhDescriptionAssembly() {
       rKeepBang.combinedDescription.startsWith(longTitleBang),
       `标题(含末尾！)必须完整保留，实际: ${rKeepBang.combinedDescription}`
     );
-    assert.ok(countChars(rKeepBang.combinedDescription) <= 50);
+    assert.ok(countBjhChars(rKeepBang.combinedDescription) <= 50);
 
     // 标题 46 字 + 短正文 → 完整保留 46 字标题，舍弃放不下的正文
     const title46 = "甲".repeat(46);
@@ -239,7 +247,7 @@ function testBjhDescriptionAssembly() {
     assert.strictEqual(r46.combinedDescription, title46);
   }
 
-  // 1e. 标题自身超 50 → 只截标题（不拼通用简介正文，不加省略号）
+  // 1e. 标题自身超正文预算 → 只截标题至预算内（话题优先保留），不加省略号
   {
     const titleOver50Punct =
       "济公在豆腐坊当众拆穿黑心掌柜往豆腐缸泼脏水的全过程，街坊邻居拍手叫好，后面这段超过五十字应该被标点截断";
@@ -255,52 +263,51 @@ function testBjhDescriptionAssembly() {
     );
     assert.ok(!r1.combinedDescription.includes("这段通用简介"));
     assert.ok(!r1.combinedDescription.includes("…"));
-    assert.ok(r1.combinedDescription.includes("#济公"));
+    assert.ok(r1.combinedDescription.endsWith(" #济公#"));
     assert.ok(!r1.combinedDescription.includes("放不下的超长话题"));
-    assert.ok(countChars(r1.combinedDescription) <= 50);
+    assert.ok(countBjhChars(r1.combinedDescription) <= 50);
 
-    // 无标点超 50 标题 → 硬截到 50，剩余 0，话题全丢
+    // 无标点超 50 标题 + 合法话题 #济公#(4 字) → 话题保留，标题硬截到 50-4=46 字
     const titleOver50Hard = "测".repeat(60);
     const r2 = applyPlatformPublishRules("百家号", {
       title: titleOver50Hard,
       description: "通用简介",
       tags: ["济公"],
     });
-    assert.strictEqual(r2.combinedDescription, "测".repeat(50));
-    assert.deepStrictEqual(r2.tags, []);
+    assert.strictEqual(r2.combinedDescription, `${"测".repeat(46)} #济公#`);
+    assert.strictEqual(countBjhChars(r2.combinedDescription), 50);
+    assert.deepStrictEqual(r2.tags, ["济公"]);
   }
 
-  // 1f. 话题识别（按 S17 修正后的规则）& 放不下丢话题
+  // 1f. 内联话题识别（#xx 与 #xx# 混合）+ 话题优先 20 字预算截断
   {
-    // 逗号紧邻内联话题 + 连写话题 + 外部话题：
-    // 1) naturalBody(49字) 已放下内联 #济公#民间故事，剩余 0 字 → 保留内联话题，丢外部 #历史 与超长话题
+    // 1) 连写内联话题 #济公#民间故事 + 外部 [历史, 超长放不下的话题标签]：
+    //    前 3 个占 4+6+4=14 ≤ 20，第 4 个占 12 超预算从末尾丢弃；正文按 50-14=36 截断
     const rInlineFit = applyPlatformPublishRules("百家号", {
       title: "济公探案",
       description: "黑心掌柜半夜偷偷往豆腐缸里泼脏水，结果当众被拆穿真相，百姓全都拍手叫好。#济公#民间故事",
       tags: ["历史", "超长放不下的话题标签"],
     });
     assert.strictEqual(rInlineFit.adjusted, true);
-    assert.strictEqual(countChars(rInlineFit.combinedDescription), 49);
-    assert.ok(rInlineFit.combinedDescription.includes("#济公#民间故事"));
-    assert.ok(!rInlineFit.combinedDescription.includes("#历史"));
-    assert.deepStrictEqual(rInlineFit.tags, ["济公", "民间故事"]);
+    assert.ok(countBjhChars(rInlineFit.combinedDescription) <= 50);
+    assert.ok(rInlineFit.combinedDescription.endsWith(" #济公# #民间故事# #历史#"));
+    assert.ok(!rInlineFit.combinedDescription.includes("超长放不下的话题标签"));
+    assert.deepStrictEqual(rInlineFit.tags, ["济公", "民间故事", "历史"]);
 
-    // 2) naturalBody(52字) 超 50 → 按 S17 拆出连写话题，正文(41字)保留，剩 8 字放下 #济公(3)+#历史(3)=7，丢 #民间传说故事(7) 与超长话题
+    // 2) #济公#民间传说故事 + 外部 [历史, 超长放不下的话题标签] → 4+8+4=16 ≤ 20，丢末尾超长话题
     const rInlineDrop = applyPlatformPublishRules("百家号", {
       title: "济公探案",
       description: "黑心掌柜半夜偷偷往豆腐缸里泼脏水，结果当众被拆穿真相，百姓全都拍手叫好。#济公#民间传说故事",
       tags: ["历史", "超长放不下的话题标签"],
     });
     assert.strictEqual(rInlineDrop.adjusted, true);
-    assert.ok(countChars(rInlineDrop.combinedDescription) <= 50);
+    assert.ok(countBjhChars(rInlineDrop.combinedDescription) <= 50);
     assert.ok(rInlineDrop.combinedDescription.includes("济公探案"));
     assert.ok(rInlineDrop.combinedDescription.includes("黑心掌柜半夜偷偷往豆腐缸里泼脏水"));
-    assert.ok(rInlineDrop.combinedDescription.includes("#济公"));
-    assert.ok(rInlineDrop.combinedDescription.includes("#历史"));
-    assert.ok(!rInlineDrop.combinedDescription.includes("#民间传说故事"));
-    assert.ok(!rInlineDrop.combinedDescription.includes("#超长放不下的话题标签"));
+    assert.ok(rInlineDrop.combinedDescription.endsWith(" #济公# #民间传说故事# #历史#"));
+    assert.ok(!rInlineDrop.combinedDescription.includes("超长放不下的话题标签"));
 
-    // 开头逗号内联话题（#减脂，正文）超 50 字时：按 S17 识别出 #减脂，绝不把逗号后正文当话题，且正文保留
+    // 开头逗号内联话题（#减脂，正文）超 50 字时：识别出 #减脂 并格式化为 #减脂#，绝不把逗号后正文当话题
     const rStartTag = applyPlatformPublishRules("百家号", {
       title: "在家减脂",
       description:
@@ -308,10 +315,10 @@ function testBjhDescriptionAssembly() {
       tags: ["健身"],
     });
     assert.strictEqual(rStartTag.adjusted, true);
-    assert.ok(countChars(rStartTag.combinedDescription) <= 50);
+    assert.ok(countBjhChars(rStartTag.combinedDescription) <= 50);
     assert.ok(rStartTag.bodyDescription.startsWith("在家减脂，每天十分钟"));
     assert.ok(!rStartTag.combinedDescription.includes("#每天十分钟"));
-    assert.ok(rStartTag.combinedDescription.includes("#减脂"));
+    assert.ok(rStartTag.combinedDescription.endsWith(" #减脂# #健身#"));
     // 幂等验证
     const rStartTag2 = applyPlatformPublishRules("百家号", rStartTag);
     assert.strictEqual(rStartTag2.adjusted, false);
@@ -320,7 +327,7 @@ function testBjhDescriptionAssembly() {
 
   // 1g. Emoji 计数（Array.from）：UTF-16 代理对计 1，不拆碎代理对
   {
-    // 20 个 emoji 标题（UTF-16 长度 40，Array.from 长度 20 < 25）+ 35 个无标点 emoji 正文 → 硬截到 50 码点，不拆碎代理对，放不下话题
+    // 20 个 emoji 标题 + 35 个无标点 emoji 正文 + 话题「热」(#热# 占 3 字) → 正文预算 47，硬截不拆代理对
     const emojiTitle20 = "🔥".repeat(20);
     const emojiBody35 = "🎉".repeat(35);
     const rEmojiHard = applyPlatformPublishRules("百家号", {
@@ -329,12 +336,12 @@ function testBjhDescriptionAssembly() {
       tags: ["热"],
     });
     assert.strictEqual(rEmojiHard.adjusted, true);
-    assert.strictEqual(countChars(rEmojiHard.combinedDescription), 50);
+    assert.strictEqual(countBjhChars(rEmojiHard.combinedDescription), 50);
     assert.strictEqual(
       rEmojiHard.combinedDescription,
-      `${emojiTitle20}，${"🎉".repeat(29)}`
+      `${emojiTitle20}，${"🎉".repeat(26)} #热#`
     );
-    assert.deepStrictEqual(rEmojiHard.tags, []);
+    assert.deepStrictEqual(rEmojiHard.tags, ["热"]);
     assert.ok(
       !/[\uD800-\uDFFF]/.test(
         rEmojiHard.combinedDescription.replace(/🔥|🎉/g, "")
@@ -342,24 +349,103 @@ function testBjhDescriptionAssembly() {
       "截断后不能出现孤立 UTF-16 代理对"
     );
 
-    // 25 个 emoji 标题（25 >= 50/2）+ 无标点长正文 → 标点截断在「，」保留完整 25 emoji 标题，剩余空间放下 #热
-    const emojiTitle25 = "🔥".repeat(25); // UTF-16 length=50, countChars=25
+    // 25 个 emoji 标题（25 >= 47/2）+ 无标点长正文 → 标点截断保留完整 25 emoji 标题 + #热#
+    const emojiTitle25 = "🔥".repeat(25); // UTF-16 length=50, countBjhChars=25
     const rEmojiPunct = applyPlatformPublishRules("百家号", {
       title: emojiTitle25,
       description: "🎉".repeat(30),
       tags: ["热"],
     });
     assert.strictEqual(rEmojiPunct.adjusted, true);
-    assert.strictEqual(rEmojiPunct.combinedDescription, `${emojiTitle25} #热`);
-    assert.strictEqual(countChars(rEmojiPunct.combinedDescription), 28);
+    assert.strictEqual(rEmojiPunct.combinedDescription, `${emojiTitle25} #热#`);
+    assert.strictEqual(countBjhChars(rEmojiPunct.combinedDescription), 28);
     assert.deepStrictEqual(rEmojiPunct.tags, ["热"]);
 
     const emojiOver50 = "🚀".repeat(55);
     const rEmojiOver = applyPlatformPublishRules("百家号", {
       title: emojiOver50,
     });
-    assert.strictEqual(countChars(rEmojiOver.combinedDescription), 50);
+    assert.strictEqual(countBjhChars(rEmojiOver.combinedDescription), 50);
     assert.strictEqual(rEmojiOver.combinedDescription, "🚀".repeat(50));
+  }
+
+  // 1g-2. S22 专项：4 话题全留截正文、超 20 字丢末尾话题、#xx# 与 #xx 混合去重、覆盖/无覆盖双路径、严格幂等
+  {
+    // (1) 无覆盖路径：4 个话题全保留，正文被截短
+    const r4 = applyPlatformPublishRules("百家号", {
+      title: "济公断豆腐坊泼脏水",
+      description:
+        "黑心掌柜半夜往豆腐缸里泼脏水，结果被济公一眼识破当众拆穿真相，街坊邻居拍手叫好，掌柜灰溜溜认错",
+      tags: ["济公", "正能量", "道义", "民间故事"],
+    });
+    assert.strictEqual(r4.adjusted, true);
+    assert.deepStrictEqual(r4.tags, ["济公", "正能量", "道义", "民间故事"]);
+    assert.ok(r4.combinedDescription.startsWith("济公断豆腐坊泼脏水"));
+    assert.ok(r4.combinedDescription.endsWith(" #济公# #正能量# #道义# #民间故事#"));
+    assert.ok(countBjhChars(r4.combinedDescription) <= 50);
+    assert.strictEqual(r4.ksFillText, r4.combinedDescription);
+    // 幂等（对象回传 + combinedDescription 直接回灌）
+    const r4Again = applyPlatformPublishRules("百家号", r4);
+    assert.strictEqual(r4Again.adjusted, false);
+    assert.strictEqual(r4Again.combinedDescription, r4.combinedDescription);
+    assert.deepStrictEqual(r4Again.tags, r4.tags);
+    const r4FeedBack = applyPlatformPublishRules("百家号", {
+      title: r4.title,
+      description: r4.combinedDescription,
+    });
+    assert.strictEqual(r4FeedBack.adjusted, false);
+    assert.strictEqual(r4FeedBack.combinedDescription, r4.combinedDescription);
+    assert.ok(!r4FeedBack.combinedDescription.includes("##"));
+
+    // (2) 话题超 20 字预算时从末尾逐个丢话题（4+5+6+8=23 > 20 → 丢「中国传统文化」）
+    const rTrimEnd = applyPlatformPublishRules("百家号", {
+      title: "济公断案",
+      description: "一场关于良心与公道的较量",
+      tags: ["济公", "正能量", "民间故事", "中国传统文化"],
+    });
+    assert.strictEqual(rTrimEnd.adjusted, true);
+    assert.deepStrictEqual(rTrimEnd.tags, ["济公", "正能量", "民间故事"]);
+    assert.ok(rTrimEnd.combinedDescription.endsWith(" #济公# #正能量# #民间故事#"));
+    assert.ok(countBjhChars(rTrimEnd.tagsText) <= 20);
+    const trimAdj = rTrimEnd.adjustments.find(
+      (a) => a.field === "tags" && a.action === "trim_tags"
+    );
+    assert.ok(trimAdj);
+    assert.deepStrictEqual(trimAdj.droppedTags, ["中国传统文化"]);
+
+    // (3) 混合写法：输入里已有 #济公# 和 #道义，与外部标签合并去重、无孤立 #、不变成 ##济公##
+    const rMixed = applyPlatformPublishRules("百家号", {
+      title: "济公断案",
+      description: "掌柜心虚露马脚 #济公# #道义",
+      tags: ["济公", "正能量", "#道义#"],
+    });
+    assert.strictEqual(rMixed.adjusted, false);
+    assert.deepStrictEqual(rMixed.tags, ["济公", "道义", "正能量"]);
+    assert.strictEqual(
+      rMixed.combinedDescription,
+      "济公断案，掌柜心虚露马脚 #济公# #道义# #正能量#"
+    );
+    assert.ok(!rMixed.bodyDescription.includes("#"));
+    assert.ok(!rMixed.combinedDescription.includes("##"));
+
+    // (4) 覆盖简介路径：含空格正文按不计空格预算截断 + 4 话题全留 + 严格幂等
+    const rOv = applyPlatformPublishRules("百家号", {
+      title: "不该拼入的通用标题",
+      descByPlatform: {
+        bjh: "AI 2026 实测，黑心掌柜往豆腐缸里泼脏水被济公当众拆穿，百姓拍手叫好。 #济公# #道义",
+      },
+      tags: ["正能量", "民间故事", "道义"],
+    });
+    assert.strictEqual(rOv.adjusted, true);
+    assert.strictEqual(rOv.title, "不该拼入的通用标题");
+    assert.ok(!rOv.combinedDescription.includes("不该拼入的通用标题"));
+    assert.deepStrictEqual(rOv.tags, ["济公", "道义", "正能量", "民间故事"]);
+    assert.ok(rOv.combinedDescription.endsWith(" #济公# #道义# #正能量# #民间故事#"));
+    assert.ok(countBjhChars(rOv.combinedDescription) <= 50);
+    assert.ok(!rOv.combinedDescription.includes("##"));
+    const rOvAgain = applyPlatformPublishRules("百家号", rOv);
+    assert.strictEqual(rOvAgain.adjusted, false);
+    assert.strictEqual(rOvAgain.combinedDescription, rOv.combinedDescription);
   }
 
   // 1h. videoMetadata + platformRulesApplied 快照端到端一致
@@ -1054,7 +1140,7 @@ async function testBjhDomClearWriteAndNoRetry() {
     }
     assert.strictEqual(
       env.editor.textContent,
-      "济公断豆腐坊泼脏水，黑心掌柜当众被拆穿 #济公",
+      "济公断豆腐坊泼脏水，黑心掌柜当众被拆穿 #济公#",
       "终检应彻底覆盖异步回填的文件名"
     );
     assert.strictEqual(env.mouseClicks, 1, "终检通过后仅点击发布一次");
@@ -1085,18 +1171,19 @@ async function testS17Round3FourEntriesAndDedupe() {
     "这场戏的看点是掌柜往豆腐缸里泼脏水，济公当众拆穿。街坊邻居全都围过来拍手叫好，黑心掌柜灰溜溜低头认错，再不敢作恶。";
   const TAG = "民间故事";
   const SHORT_TITLE = "济公断案";
-  const EXPECT_25 = `${DESC_25} #${TAG}`;
+  const EXPECT_25 = `${DESC_25} #${TAG}#`;
   const EXPECT_57 = applyPlatformPublishRules("百家号", {
     title: "",
     descByPlatform: { bjh: DESC_57 },
     tags: [TAG],
   }).combinedDescription;
-  const EXPECT_NO_MAP = `${SHORT_TITLE}，${DESC_25} #${TAG}`;
+  const EXPECT_NO_MAP = `${SHORT_TITLE}，${DESC_25} #${TAG}#`;
 
-  assert.strictEqual(countChars(DESC_25), 25, "25 字样例字数须精确为 25");
-  assert.strictEqual(countChars(DESC_57), 57, "57 字样例字数须精确为 57");
-  assert.strictEqual(countChars(EXPECT_25), 31);
-  assert.ok(countChars(EXPECT_57) <= 50, `57 字截断后应 <= 50，实际=${countChars(EXPECT_57)}`);
+  assert.strictEqual(countBjhChars(DESC_25), 25, "25 字样例字数须精确为 25");
+  assert.strictEqual(countBjhChars(DESC_57), 57, "57 字样例字数须精确为 57");
+  assert.strictEqual(countBjhChars(EXPECT_25), 31);
+  assert.ok(countBjhChars(EXPECT_57) <= 50, `57 字截断后不计空格应 <= 50，实际=${countBjhChars(EXPECT_57)}`);
+  assert.ok(EXPECT_57.endsWith(` #${TAG}#`), `57 字截断后应优先保留话题 #${TAG}#，实际=${EXPECT_57}`);
   assert.ok(!EXPECT_57.includes(STEM), "57 字结果绝不含文件名");
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mm-s17-r3-"));
@@ -1951,7 +2038,7 @@ async function testS17Round4ThrottledScheduledRebuild() {
     "这场戏的看点是掌柜往豆腐缸里泼脏水，济公当众拆穿。街坊邻居全都围过来拍手叫好，黑心掌柜灰溜溜低头认错，再不敢作恶。";
   const TAG = "民间故事";
   const SHORT_TITLE = "济公断案";
-  const EXPECT_25 = `${DESC_25} #${TAG}`;
+  const EXPECT_25 = `${DESC_25} #${TAG}#`;
   const EXPECT_57 = applyPlatformPublishRules("百家号", {
     title: "",
     descByPlatform: { bjh: DESC_57 },
@@ -2843,8 +2930,8 @@ async function testS17Round4ThrottledScheduledRebuild() {
       assert.strictEqual(legacyPayload.data.originalStatement, undefined);
       assert.strictEqual(
         extractBjhPageDesc(legacyPayload.data),
-        `${SHORT_TITLE}，${DESC_25} #${TAG}`,
-        "旧记录无分平台映射时仍按「标题，简介」组装"
+        `${SHORT_TITLE}，${DESC_25} #${TAG}#`,
+        "旧记录无分平台映射时仍按「标题，简介 #话题#」组装"
       );
     }
 
