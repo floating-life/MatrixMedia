@@ -4943,7 +4943,7 @@ function writeStatsXlsx(data, filePath, options = {}) {
   }
 
   fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-  const buf = xlsx.write(wb, { type: "buffer", bookType: "xlsx" });
+  const buf = xlsx.write(wb, { type: "buffer", bookType: "xlsx", compression: true });
   fs.writeFileSync(resolvedPath, buf);
   return resolvedPath;
 }
