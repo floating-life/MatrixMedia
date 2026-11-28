@@ -2217,6 +2217,32 @@ export async function selectPlatformCollection(
         ? `页面脚本异常：${openResult.error}`
         : "页面未找到合集选择入口";
     const msg = `${canonicalPlatform}选择合集「${targetName}」失败：${reasonText}；入口查找：${entrySummary}；页面候选合集（最多${COLLECTION_CANDIDATE_LIMIT}个）：（未打开入口，无候选）`;
+    // 2026-11-28 真机：快手新号（赛博老司机）发布页整栏没有「加入合集」，同一时段老号正常。
+    // 仅快手：页面根本没有合集入口时不中止发布（抖音合集藏在「更多设置」里，缺失更可能是没展开，仍中止）：跳过合集照常发，提示到平台「合集管理」手动加入。
+    // 入口禁用 / 影子树缺失 / 脚本异常 / 选项与回读失败仍按原规则中止。
+    if (
+      canonicalPlatform === "快手" &&
+      openResult &&
+      openResult.reason === "entry_not_found" &&
+      !openResult.error &&
+      // 表单标签里一个「合集」都没有才算整栏缺失；有合集栏但入口被安全规则拒绝时仍中止
+      !(
+        openResult.diagnostics &&
+        Array.isArray(openResult.diagnostics.formLabels) &&
+        openResult.diagnostics.formLabels.some((t) => /合集/.test(String(t || "")))
+      )
+    ) {
+      console.warn(
+        `[collection] ⚠️ ${canonicalPlatform} 发布页没有合集入口，跳过合集「${targetName}」照常发布，请发布后到平台「合集管理」手动加入。诊断：${msg}`
+      );
+      return {
+        skipped: true,
+        selected: false,
+        name: targetName,
+        entryMissing: true,
+        warning: `${canonicalPlatform}发布页没有合集入口，未加入合集「${targetName}」，请到合集管理手动加入`,
+      };
+    }
     await failWithScreenshot(
       isEntryDisabled
         ? "collection_entry_disabled"

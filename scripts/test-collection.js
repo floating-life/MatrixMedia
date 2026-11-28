@@ -1238,9 +1238,21 @@ async function testFakePageFlows() {
         `${ptName} 应打印 [collection] 诊断日志`
       );
 
-      // 7b. 失败路径 1：入口缺失
+      // 7b. 失败路径 1：入口缺失（2026-11-28 起快手改为跳过合集照常发布，其余平台仍中止）
       let shots = 0;
       const missingEntry = buildFakeCollectionPage(key, "missing_entry");
+      if (key === "ks") {
+        const skipRes = await collectionMod.selectPlatformCollection(
+          missingEntry.page,
+          ptName,
+          { collection: "民间故事" },
+          { timeouts: fastTimeouts, captureScreenshot: async () => { shots += 1; return ""; } }
+        );
+        assert.strictEqual(skipRes.skipped, true);
+        assert.strictEqual(skipRes.entryMissing, true);
+        assert.strictEqual(skipRes.selected, false);
+        assert.strictEqual(shots, 0, "快手入口缺失跳过时不截图、不抛错");
+      } else {
       await assert.rejects(
         () =>
           collectionMod.selectPlatformCollection(
@@ -1266,6 +1278,7 @@ async function testFakePageFlows() {
         }
       );
       assert.strictEqual(shots, 1, `${ptName} 入口缺失必须截图`);
+      }
 
       // 7c. 失败路径 2：同名合集缺失（页面有 12 个候选，含前缀相近「民间故事番外」）
       shots = 0;
