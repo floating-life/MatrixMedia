@@ -57,6 +57,8 @@ const {
   sanitizeTextCell,
   buildDefaultExportFileName,
   resolveDefaultCutoffDate,
+  countWorkIntradayRows,
+  slimWorkIntradayRows,
   buildContentSummaryData,
   buildStatsWorkbookData,
   writeStatsXlsx,
@@ -139,7 +141,12 @@ async function main() {
       assert.strictEqual(emptyData.sheets["账号日快照"].length, 1);
       assert.ok(emptyData.sheets["分析"].length > 10, "分析 sheet 应含小结与各节结构");
       assert.ok(emptyData.sheets["字段说明"].length > 45);
-      assert.strictEqual(emptyData.sheets["导出信息"].length, 9);
+      assert.strictEqual(emptyData.sheets["导出信息"].length, 10);
+      const emptyMetaMap = new Map(emptyData.sheets["导出信息"].slice(1).map((r) => [r[0], r[1]]));
+      assert.ok(
+        String(emptyMetaMap.get("时段明细") || "").startsWith("原始 0 行 → 导出 0 行"),
+        "空数据导出信息应含时段明细行数说明"
+      );
       // P3：无动态列时，字段说明不得包含不存在的动态列占位符，且与单表 sheet 实际表头 1:1 严格一致
       const emptySchemaRows = emptyData.sheets["字段说明"].slice(1);
       assert.strictEqual(
@@ -4173,6 +4180,390 @@ async function main() {
       }
 
       console.log("✓ S13-r1/r2 返修回归（历史截止导出/第三平台整行隐藏/稳定键标题变化/record:pos错位/读失败中止）全通过");
+    }
+
+    /* ---------- S23: 作品时段明细默认精简、intradayFull、行上限与导出信息/字段说明 ---------- */
+    {
+      const ts = (ymd, hh, mm = 0) =>
+        Date.parse(
+          `${ymd}T${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}:00+08:00`
+        );
+
+      const s23Deps = {
+        now: ts("2026-11-29", 22, 0),
+        listAccounts: () => [
+          { group: "G1", platform: "抖音" },
+          { group: "G1", platform: "快手" },
+          { group: "G2", platform: "抖音" },
+        ],
+        readWorks: (g, p) => {
+          if (g === "G1" && p === "抖音") {
+            return [
+              { workId: "W_ZERO", title: "全天零增量作品", publishTime: ts("2026-11-28", 9, 0) },
+              { workId: "W_DELTA", title: "中段有增量作品", publishTime: ts("2026-11-28", 10, 0) },
+              { workId: "W_SINGLE", title: "单条快照作品", publishTime: ts("2026-11-29", 8, 0) },
+            ];
+          }
+          if (g === "G1" && p === "快手") {
+            return [
+              { workId: "W_ZERO", title: "快手同ID多快照", publishTime: ts("2026-11-28", 9, 0) },
+            ];
+          }
+          return [
+            { workId: "W_ZERO", title: "G2同ID单快照", publishTime: ts("2026-11-29", 9, 0) },
+          ];
+        },
+        readWorksDaily: (g, p) => {
+          if (g === "G1" && p === "抖音") {
+            return {
+              W_ZERO: { "2026-11-28": { play: 100, like: 10, comment: 2 }, "2026-11-29": { play: 100, like: 10, comment: 2 } },
+              W_DELTA: { "2026-11-29": { play: 220, like: 22, comment: 3 } },
+              W_SINGLE: { "2026-11-29": { play: 50, like: 5, comment: 1 } },
+            };
+          }
+          if (g === "G1" && p === "快手") {
+            return { W_ZERO: { "2026-11-29": { play: 300, like: 30, comment: 4 } } };
+          }
+          return { W_ZERO: { "2026-11-29": { play: 80, like: 8, comment: 1 } } };
+        },
+        readWorksIntraday: (g, p) => {
+          if (g === "G1" && p === "抖音") {
+            return {
+              // 1) 一天内 5 条零增量快照（相对前一天 11-28 22:00 亦为 0 增量）→ 只留首(08:00)和末(16:00)两条；
+              //    且末条(16:00)的距上次小时数仍按原始相邻快照(14:00)算 = 2h（不重算为 8h）
+              W_ZERO: [
+                { date: "2026-11-28", slot: "22:00", collectedAt: ts("2026-11-28", 22, 0), play: 100, like: 10, comment: 2 },
+                { date: "2026-11-29", slot: "08:00", collectedAt: ts("2026-11-29", 8, 0), play: 100, like: 10, comment: 2 },
+                { date: "2026-11-29", slot: "10:00", collectedAt: ts("2026-11-29", 10, 0), play: 100, like: 10, comment: 2 },
+                { date: "2026-11-29", slot: "12:00", collectedAt: ts("2026-11-29", 12, 0), play: 100, like: 10, comment: 2 },
+                { date: "2026-11-29", slot: "14:00", collectedAt: ts("2026-11-29", 14, 0), play: 100, like: 10, comment: 2 },
+                { date: "2026-11-29", slot: "16:00", collectedAt: ts("2026-11-29", 16, 0), play: 100, like: 10, comment: 2 },
+              ],
+              // 2) 一天内 7 条快照：
+              //    08:00 首条(首次 delta=null) → 留
+              //    10:00 零增量 → 省
+              //    12:00 播放 +20（非0）→ 留，且 hoursSincePrev = 2（相对被省略的 10:00，而非 08:00）
+              //    14:00 点赞 +2（非0）→ 留
+              //    16:00 评论 -1（负增量也非0）→ 留
+              //    18:00 零增量 → 省
+              //    20:00 末条（零增量）→ 留，hoursSincePrev = 2（相对 18:00）
+              W_DELTA: [
+                { date: "2026-11-29", slot: "08:00", collectedAt: ts("2026-11-29", 8, 0), play: 200, like: 20, comment: 4 },
+                { date: "2026-11-29", slot: "10:00", collectedAt: ts("2026-11-29", 10, 0), play: 200, like: 20, comment: 4 },
+                { date: "2026-11-29", slot: "12:00", collectedAt: ts("2026-11-29", 12, 0), play: 220, like: 20, comment: 4 },
+                { date: "2026-11-29", slot: "14:00", collectedAt: ts("2026-11-29", 14, 0), play: 220, like: 22, comment: 4 },
+                { date: "2026-11-29", slot: "16:00", collectedAt: ts("2026-11-29", 16, 0), play: 220, like: 22, comment: 3 },
+                { date: "2026-11-29", slot: "18:00", collectedAt: ts("2026-11-29", 18, 0), play: 220, like: 22, comment: 3 },
+                { date: "2026-11-29", slot: "20:00", collectedAt: ts("2026-11-29", 20, 0), play: 220, like: 22, comment: 3 },
+              ],
+              // 3) 单条快照桶 → 保留 1 条
+              W_SINGLE: [
+                { date: "2026-11-29", slot: "09:00", collectedAt: ts("2026-11-29", 9, 0), play: 50, like: 5, comment: 1 },
+              ],
+            };
+          }
+          if (g === "G1" && p === "快手") {
+            return {
+              // 4) 不同平台同 workId 独立分桶：3 条零增量 → 留首(10:30, 实际10:31)与末(10:00, 实际10:40)验证按实际 collectedAt 排序
+              W_ZERO: [
+                { date: "2026-11-29", slot: "10:00", collectedAt: ts("2026-11-29", 10, 40), play: 300, like: 30, comment: 4 },
+                { date: "2026-11-29", slot: "10:30", collectedAt: ts("2026-11-29", 10, 31), play: 300, like: 30, comment: 4 },
+                { date: "2026-11-29", slot: "10:35", collectedAt: ts("2026-11-29", 10, 35), play: 300, like: 30, comment: 4 },
+              ],
+            };
+          }
+          return {
+            // 5) 不同分组同平台同 workId 独立分桶：单条 → 保留 1 条
+            W_ZERO: [
+              { date: "2026-11-29", slot: "11:00", collectedAt: ts("2026-11-29", 11, 0), play: 80, like: 8, comment: 1 },
+            ],
+          };
+        },
+        readDaily: () => ({}),
+        readPushRecords: () => [],
+      };
+
+      // 原始 2026-11-29 快照总数：5(W_ZERO) + 7(W_DELTA) + 1(W_SINGLE) + 3(KS W_ZERO) + 1(G2 W_ZERO) = 17 行
+      // 精简后应保留：2(W_ZERO) + 5(W_DELTA) + 1(W_SINGLE) + 2(KS W_ZERO) + 1(G2 W_ZERO) = 11 行
+      const wbSlim = buildStatsWorkbookData(
+        { from: "2026-11-29", to: "2026-11-29" },
+        s23Deps
+      );
+      const slimRows = wbSlim.sheets["作品时段明细"].slice(1);
+      assert.strictEqual(wbSlim.counts.workIntradayRows, 11, "精简后总行数应为 11");
+      assert.strictEqual(slimRows.length, 11);
+
+      // 1) 一天内多条零增量快照只留首末两条，且距上次小时数按原始相邻快照计算不重算
+      const dyZeroRows = slimRows.filter((r) => r[3] === "抖音" && r[4] === "G1" && r[7] === "W_ZERO");
+      assert.deepStrictEqual(
+        dyZeroRows.map((r) => r[1]),
+        ["08:00", "16:00"],
+        "W_ZERO 一天内 5 条零增量快照应只留首末两条"
+      );
+      assert.strictEqual(dyZeroRows[0][15], 0, "首条相对前日 22:00 播放增量为 0");
+      assert.strictEqual(dyZeroRows[0][18], 10, "首条距上次小时数按前日 22:00 计算为 10h");
+      assert.strictEqual(dyZeroRows[1][15], 0, "末条播放增量仍为 0");
+      assert.strictEqual(
+        dyZeroRows[1][18],
+        2,
+        "末条距上次小时数必须按原始相邻快照(14:00)算 2h，不得因省略中间行重算为 8h"
+      );
+
+      // 2) 有增量（播放/点赞/评论，含负增量）的行全部保留，零增量中间行省略，且增量与距上次小时数不重算
+      const dyDeltaRows = slimRows.filter((r) => r[3] === "抖音" && r[4] === "G1" && r[7] === "W_DELTA");
+      assert.deepStrictEqual(
+        dyDeltaRows.map((r) => r[1]),
+        ["08:00", "12:00", "14:00", "16:00", "20:00"],
+        "W_DELTA 应保留首末及播放/点赞/评论非0增量行，省略 10:00 和 18:00"
+      );
+      assert.strictEqual(dyDeltaRows[1][15], 20, "12:00 播放增量 +20");
+      assert.strictEqual(dyDeltaRows[1][18], 2, "12:00 距上次小时数仍按被省略的 10:00 计算为 2h");
+      assert.strictEqual(dyDeltaRows[2][16], 2, "14:00 点赞增量 +2");
+      assert.strictEqual(dyDeltaRows[3][17], -1, "16:00 评论负增量 -1 应保留");
+      assert.strictEqual(dyDeltaRows[4][18], 2, "20:00 末条距上次小时数仍按被省略的 18:00 计算为 2h");
+
+      // 3) 单条快照桶保留 1 条（不重复、不丢失）
+      const singleRows = slimRows.filter((r) => r[3] === "抖音" && r[4] === "G1" && r[7] === "W_SINGLE");
+      assert.strictEqual(singleRows.length, 1);
+      assert.strictEqual(singleRows[0][1], "09:00");
+
+      const g2SingleRows = slimRows.filter((r) => r[3] === "抖音" && r[4] === "G2" && r[7] === "W_ZERO");
+      assert.strictEqual(g2SingleRows.length, 1, "不同分组同 workId 应独立分桶保留 1 条");
+      assert.strictEqual(g2SingleRows[0][1], "11:00");
+
+      // 4) 不同平台同 workId 独立分桶，按实际 collectedAt 排序取首末
+      const ksZeroRows = slimRows.filter((r) => r[3] === "快手" && r[4] === "G1" && r[7] === "W_ZERO");
+      assert.deepStrictEqual(
+        ksZeroRows.map((r) => r[1]),
+        ["10:30", "10:00"],
+        "按实际 collectedAt 排序后首条应为 10:30(10:31)，末条应为 10:00(10:40)，省略中间 10:35"
+      );
+
+      // 5) intradayFull: true 返回全部 17 行
+      const wbFull = buildStatsWorkbookData(
+        { from: "2026-11-29", to: "2026-11-29", intradayFull: true },
+        s23Deps
+      );
+      assert.strictEqual(wbFull.counts.workIntradayRows, 17, "intradayFull: true 应返回全部 17 行");
+      assert.strictEqual(wbFull.sheets["作品时段明细"].slice(1).length, 17);
+
+      // 6) 其他工作表（作品日明细/作品跨平台汇总/平台日汇总/账号日快照/分析）在精简与完整模式下完全一致
+      for (const otherSheet of [
+        "作品日明细",
+        "作品跨平台汇总",
+        "平台日汇总",
+        "账号日快照",
+        "分析",
+        "分析-G1",
+        "分析-G2",
+      ]) {
+        assert.deepStrictEqual(
+          wbSlim.sheets[otherSheet],
+          wbFull.sheets[otherSheet],
+          `精简模式不得影响其他工作表：${otherSheet}`
+        );
+      }
+
+      // 7) 导出信息的「时段明细」行数说明正确
+      const slimMetaMap = new Map(wbSlim.sheets["导出信息"].slice(1).map((r) => [r[0], r[1]]));
+      const fullMetaMap = new Map(wbFull.sheets["导出信息"].slice(1).map((r) => [r[0], r[1]]));
+      const slimMetaVal = String(slimMetaMap.get("时段明细") || "");
+      const fullMetaVal = String(fullMetaMap.get("时段明细") || "");
+      assert.ok(
+        slimMetaVal.includes("原始 17 行 → 导出 11 行"),
+        `精简模式导出信息应写「原始 17 行 → 导出 11 行」，实际：${slimMetaVal}`
+      );
+      assert.ok(
+        slimMetaVal.includes("精简"),
+        `精简模式导出信息应附精简规则说明，实际：${slimMetaVal}`
+      );
+      assert.strictEqual(
+        fullMetaVal,
+        "原始 17 行 → 导出 17 行（完整）",
+        `intradayFull 导出信息应标明完整，实际：${fullMetaVal}`
+      );
+
+      // 8) 字段说明：包含精简口径与「增量与距上次小时数按原始相邻快照计算」，且 1:1 对齐 19 列
+      const s23SchemaIntraday = wbSlim.sheets["字段说明"]
+        .slice(1)
+        .filter((r) => r[0] === "作品时段明细");
+      assert.deepStrictEqual(
+        s23SchemaIntraday.map((r) => r[1]),
+        WORK_INTRADAY_HEADERS,
+        "字段说明与作品时段明细表头必须 1:1 对齐"
+      );
+      const s23SchemaIntradayText = s23SchemaIntraday.map((r) => r[3]).join("\n");
+      assert.ok(
+        s23SchemaIntradayText.includes("默认只保留有增量的快照和每个作品每天的首末两条"),
+        "字段说明应写明作品时段明细默认精简规则"
+      );
+      assert.ok(
+        s23SchemaIntradayText.includes("增量与距上次小时数按原始相邻快照计算"),
+        "字段说明应如实写明增量与距上次小时数按原始相邻快照计算"
+      );
+
+      // 9) 行数上限检查（countWorkIntradayRows / maxRows）按精简后行数计，与实际写出一致
+      //    9a) maxRows = 10：精简后 11 > 10，在构建前即按精简后行数 11 抛 ROW_LIMIT_EXCEEDED（而非原始 17）
+      assert.throws(
+        () =>
+          buildStatsWorkbookData(
+            { from: "2026-11-29", to: "2026-11-29", maxRows: 10 },
+            s23Deps
+          ),
+        (err) => {
+          assert.strictEqual(err.code, ROW_LIMIT_EXCEEDED_CODE);
+          assert.strictEqual(err.sheetName, "作品时段明细");
+          assert.strictEqual(err.rowCount, 11, "默认精简超限应按精简后行数 11 报错");
+          return true;
+        }
+      );
+
+      //    9b) 造 6 作品 × 24 小时全零增量 = 原始 144 行、精简后 12 行，令 maxRows = 110（高于字段说明 95 行与分析行数）：
+      //        默认精简 12 <= 110 应成功导出，intradayFull 144 > 110 应抛 ROW_LIMIT_EXCEEDED(144)
+      const hourlyWorks = [];
+      const hourlyDaily = {};
+      const hourlyIntraday = {};
+      for (let wi = 1; wi <= 6; wi++) {
+        const wid = `W_H${wi}`;
+        hourlyWorks.push({ workId: wid, title: `小时零增量${wi}`, publishTime: ts("2026-11-28", 9, 0) });
+        hourlyDaily[wid] = { "2026-11-29": { play: 100 * wi, like: 10, comment: 1 } };
+        hourlyIntraday[wid] = [];
+        for (let h = 0; h < 24; h++) {
+          const hh = String(h).padStart(2, "0");
+          hourlyIntraday[wid].push({
+            date: "2026-11-29",
+            slot: `${hh}:00`,
+            collectedAt: ts("2026-11-29", h, 0),
+            play: 100 * wi,
+            like: 10,
+            comment: 1,
+          });
+        }
+      }
+      const s23LimitDeps = {
+        now: ts("2026-11-29", 23, 30),
+        listAccounts: () => [{ group: "G1", platform: "抖音" }],
+        readWorks: () => hourlyWorks,
+        readWorksDaily: () => hourlyDaily,
+        readWorksIntraday: () => hourlyIntraday,
+        readDaily: () => ({}),
+        readPushRecords: () => [],
+      };
+      const wbLimitPass = buildStatsWorkbookData(
+        { from: "2026-11-29", to: "2026-11-29", maxRows: 110 },
+        s23LimitDeps
+      );
+      assert.strictEqual(wbLimitPass.counts.workIntradayRows, 12, "原始 144 行精简为 12 行应通过 maxRows=110");
+      const limitMetaMap = new Map(wbLimitPass.sheets["导出信息"].slice(1).map((r) => [r[0], r[1]]));
+      assert.ok(
+        String(limitMetaMap.get("时段明细") || "").includes("原始 144 行 → 导出 12 行"),
+        "导出信息应记录 原始 144 行 → 导出 12 行"
+      );
+
+      assert.throws(
+        () =>
+          buildStatsWorkbookData(
+            { from: "2026-11-29", to: "2026-11-29", maxRows: 110, intradayFull: true },
+            s23LimitDeps
+          ),
+        (err) => {
+          assert.strictEqual(err.code, ROW_LIMIT_EXCEEDED_CODE);
+          assert.strictEqual(err.sheetName, "作品时段明细");
+          assert.strictEqual(err.rowCount, 144, "intradayFull 超限应按完整行数 144 报错");
+          return true;
+        }
+      );
+
+      //    9c) 含 deletedContents 时同样按精简后行数计（删除 1 个作品后原始 120 行、精简 10 行）
+      const s23DelLimitDeps = {
+        ...s23LimitDeps,
+        readLinkOverrides: () => ({
+          version: 1,
+          updatedAt: ts("2026-11-29", 23, 0),
+          contents: {},
+          overrides: {},
+          deletedContents: {
+            "unlinked:抖音:W_H6": {
+              deletedAt: ts("2026-11-29", 23, 0),
+              title: "小时零增量6",
+              pwKeys: ["抖音|W_H6"],
+            },
+          },
+        }),
+      };
+      assert.throws(
+        () =>
+          buildStatsWorkbookData(
+            { from: "2026-11-29", to: "2026-11-29", maxRows: 9 },
+            s23DelLimitDeps
+          ),
+        (err) => {
+          assert.strictEqual(err.code, ROW_LIMIT_EXCEEDED_CODE);
+          assert.strictEqual(err.sheetName, "作品时段明细");
+          assert.strictEqual(err.rowCount, 10, "含 deletedContents 时应按精简后行数 10 报错");
+          return true;
+        }
+      );
+      const wbDelLimitPass = buildStatsWorkbookData(
+        { from: "2026-11-29", to: "2026-11-29", maxRows: 110 },
+        s23DelLimitDeps
+      );
+      assert.strictEqual(wbDelLimitPass.counts.workIntradayRows, 10);
+      assert.throws(
+        () =>
+          buildStatsWorkbookData(
+            { from: "2026-11-29", to: "2026-11-29", maxRows: 110, intradayFull: true },
+            s23DelLimitDeps
+          ),
+        (err) => {
+          assert.strictEqual(err.code, ROW_LIMIT_EXCEEDED_CODE);
+          assert.strictEqual(err.sheetName, "作品时段明细");
+          assert.strictEqual(err.rowCount, 120, "含 deletedContents 且 intradayFull 时应按 120 行报错");
+          return true;
+        }
+      );
+
+      // 10) countWorkIntradayRows 直接调用与 slimWorkIntradayRows contentKey 兜底验证
+      const directEntries = [
+        {
+          acc: { group: "G1", platform: "抖音", works: s23Deps.readWorks("G1", "抖音") },
+          worksIntraday: s23Deps.readWorksIntraday("G1", "抖音"),
+        },
+        {
+          acc: { group: "G1", platform: "快手", works: s23Deps.readWorks("G1", "快手") },
+          worksIntraday: s23Deps.readWorksIntraday("G1", "快手"),
+        },
+        {
+          acc: { group: "G2", platform: "抖音", works: s23Deps.readWorks("G2", "抖音") },
+          worksIntraday: s23Deps.readWorksIntraday("G2", "抖音"),
+        },
+      ];
+      assert.strictEqual(
+        countWorkIntradayRows(directEntries, "2026-11-29", "2026-11-29"),
+        11,
+        "countWorkIntradayRows 默认应返回精简后行数 11"
+      );
+      assert.strictEqual(
+        countWorkIntradayRows(directEntries, "2026-11-29", "2026-11-29", null, null, {
+          intradayFull: true,
+        }),
+        17,
+        "countWorkIntradayRows({ intradayFull: true }) 应返回原始行数 17"
+      );
+
+      const fallbackSlim = slimWorkIntradayRows([
+        { platform: "抖音", group: "G1", workId: "", contentKey: "file:/a.mp4", date: "2026-11-29", slot: "08:00", playDelta: 0, likeDelta: 0, commentDelta: 0 },
+        { platform: "抖音", group: "G1", workId: "", contentKey: "file:/a.mp4", date: "2026-11-29", slot: "10:00", playDelta: 0, likeDelta: 0, commentDelta: 0 },
+        { platform: "抖音", group: "G1", workId: "", contentKey: "file:/a.mp4", date: "2026-11-29", slot: "12:00", playDelta: 0, likeDelta: 0, commentDelta: 0 },
+        { platform: "抖音", group: "G1", workId: "", contentKey: "file:/b.mp4", date: "2026-11-29", slot: "10:00", playDelta: 0, likeDelta: 0, commentDelta: 0 },
+      ]);
+      assert.deepStrictEqual(
+        fallbackSlim.map((r) => `${r.contentKey}@${r.slot}`),
+        ["file:/a.mp4@08:00", "file:/a.mp4@12:00", "file:/b.mp4@10:00"],
+        "workId 缺失时应按 contentKey 分桶精简"
+      );
+
+      console.log("✓ S23 作品时段明细默认精简（首末/有增量/单条/intradayFull/行上限/导出信息/字段说明）通过");
     }
 
     // 恢复 require.cache

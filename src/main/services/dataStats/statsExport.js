@@ -1511,9 +1511,176 @@ function loadAccountsWorksIntraday(accountsData, io, range, excludedWorkIdsByGp 
   return entries;
 }
 
-function countWorkIntradayRows(accountsWithIntraday, from, to, link, deletedFilterOrSet) {
-  let count = 0;
+function normalizeIntradayCollectedAtMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (raw instanceof Date) {
+    const t = raw.getTime();
+    return Number.isFinite(t) && t > 0 ? t : null;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const s = raw.trim();
+    const ms = /^\d+$/.test(s) ? Number(s) : Date.parse(s);
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return null;
+}
+
+function compareIntradayPointTime(a, b) {
+  const ta = a.sortTsMs;
+  const tb = b.sortTsMs;
+  if (ta !== null && tb !== null && ta !== tb) return ta - tb;
+  if (ta !== null && tb === null) return -1;
+  if (ta === null && tb !== null) return 1;
+  if (a.date !== b.date) return compareText(a.date, b.date);
+  if (a.slot !== b.slot) return compareText(a.slot, b.slot);
+  return 0;
+}
+
+function hasNonZeroIntradayDelta(row) {
+  if (!isPlainObject(row)) return false;
+  return (
+    (typeof row.playDelta === "number" && Number.isFinite(row.playDelta) && row.playDelta !== 0) ||
+    (typeof row.likeDelta === "number" && Number.isFinite(row.likeDelta) && row.likeDelta !== 0) ||
+    (typeof row.commentDelta === "number" &&
+      Number.isFinite(row.commentDelta) &&
+      row.commentDelta !== 0)
+  );
+}
+
+function buildIntradaySlimBucketKey(platform, group, workId, contentKey, date) {
+  const p = platform == null ? "" : String(platform);
+  const g = group == null ? "" : String(group);
+  const wid = workId != null ? String(workId) : "";
+  const ck = contentKey != null ? String(contentKey) : "";
+  const entity = wid !== "" ? `w:${wid}` : ck !== "" ? `c:${ck}` : "";
+  const d = date == null ? "" : String(date);
+  return `${p}\0${g}\0${entity}\0${d}`;
+}
+
+/**
+ * 作品时段明细默认精简：
+ * 按 (平台, 分组, 作品ID 或 内容ID, 日期) 分桶，保留：
+ * - 每桶按 slot/采集时间排序后的第一条和最后一条；
+ * - 或「播放较上次增量 / 点赞较上次增量 / 评论较上次增量」任一项非 0 且非空的行。
+ * 不重算增量与距上次小时数，保持原行顺序。
+ */
+function slimWorkIntradayRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return [];
+  const n = rows.length;
+  const keep = new Uint8Array(n);
+  const buckets = new Map();
+
+  for (let i = 0; i < n; i++) {
+    const r = rows[i];
+    if (!isPlainObject(r)) continue;
+    const collectedAt = normalizeIntradayCollectedAtMs(r.collectedAt);
+    const sortTsMs =
+      typeof r.sortTsMs === "number" && Number.isFinite(r.sortTsMs)
+        ? r.sortTsMs
+        : resolveIntradaySortTsMs(r.date, r.slot, collectedAt);
+    const item = {
+      idx: i,
+      sortTsMs,
+      date: typeof r.date === "string" ? r.date : "",
+      slot: typeof r.slot === "string" ? r.slot : "",
+    };
+    if (hasNonZeroIntradayDelta(r)) {
+      keep[i] = 1;
+    }
+    const bucketKey = buildIntradaySlimBucketKey(
+      r.platform,
+      r.group,
+      r.workId,
+      r.contentKey,
+      item.date
+    );
+    const bucket = buckets.get(bucketKey);
+    if (!bucket) {
+      buckets.set(bucketKey, { first: item, last: item });
+    } else {
+      if (compareIntradayPointTime(item, bucket.first) < 0) {
+        bucket.first = item;
+      }
+      if (compareIntradayPointTime(item, bucket.last) >= 0) {
+        bucket.last = item;
+      }
+    }
+  }
+
+  for (const bucket of buckets.values()) {
+    keep[bucket.first.idx] = 1;
+    keep[bucket.last.idx] = 1;
+  }
+
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) out.push(rows[i]);
+  }
+  return out;
+}
+
+function countWorkIntradayRows(
+  accountsWithIntraday,
+  from,
+  to,
+  link,
+  deletedFilterOrSet,
+  options = {}
+) {
+  const intradayFull = Boolean(isPlainObject(options) && options.intradayFull);
+  const fromStr = typeof from === "string" && from.trim() ? from.trim() : "";
+  const toStr = typeof to === "string" && to.trim() ? to.trim() : "";
   const hasDeletedFilter = hasActiveDeletedFilter(deletedFilterOrSet);
+  const hasLink = link instanceof Map;
+
+  if (intradayFull) {
+    let count = 0;
+    for (const entry of Array.isArray(accountsWithIntraday) ? accountsWithIntraday : []) {
+      const map = entry && isPlainObject(entry.worksIntraday) ? entry.worksIntraday : null;
+      if (!map) continue;
+      const acc = entry && isPlainObject(entry.acc) ? entry.acc : null;
+      const groupStr = acc && acc.group != null ? String(acc.group) : "";
+      const platformStr = acc && acc.platform != null ? String(acc.platform) : "";
+      const workTitleById = hasDeletedFilter && acc ? buildWorkTitleMap(acc.works) : null;
+      const workIds = Object.keys(map);
+      for (let wi = 0; wi < workIds.length; wi++) {
+        const workId = workIds[wi];
+        if (
+          hasDeletedFilter &&
+          isWorkHiddenByDeletedContents(
+            groupStr,
+            platformStr,
+            workId,
+            link,
+            deletedFilterOrSet,
+            (workTitleById && workTitleById.get(workId)) || DELETED_WORK_TITLE
+          )
+        ) {
+          continue;
+        }
+        const list = safeOwnGet(map, workId);
+        if (!Array.isArray(list) || !list.length) continue;
+        const seenSlots = new Set();
+        for (let pi = 0; pi < list.length; pi++) {
+          const pt = list[pi];
+          if (!isPlainObject(pt)) continue;
+          const d = typeof pt.date === "string" ? pt.date.trim() : "";
+          const s = typeof pt.slot === "string" ? pt.slot.trim() : "";
+          if (!isValidDateStr(d) || !SLOT_TIME_RE.test(s)) continue;
+          if (fromStr && d < fromStr) continue;
+          if (toStr && d > toStr) continue;
+          const slotKey = `${d} ${s}`;
+          if (!seenSlots.has(slotKey)) {
+            seenSlots.add(slotKey);
+            count += 1;
+          }
+        }
+      }
+    }
+    return count;
+  }
+
+  const buckets = new Map();
   for (const entry of Array.isArray(accountsWithIntraday) ? accountsWithIntraday : []) {
     const map = entry && isPlainObject(entry.worksIntraday) ? entry.worksIntraday : null;
     if (!map) continue;
@@ -1539,21 +1706,110 @@ function countWorkIntradayRows(accountsWithIntraday, from, to, link, deletedFilt
       }
       const list = safeOwnGet(map, workId);
       if (!Array.isArray(list) || !list.length) continue;
-      const seenSlots = new Set();
+
+      const byDateSlot = new Map();
       for (let pi = 0; pi < list.length; pi++) {
         const pt = list[pi];
         if (!isPlainObject(pt)) continue;
         const d = typeof pt.date === "string" ? pt.date.trim() : "";
         const s = typeof pt.slot === "string" ? pt.slot.trim() : "";
         if (!isValidDateStr(d) || !SLOT_TIME_RE.test(s)) continue;
-        if (from && d < from) continue;
-        if (to && d > to) continue;
+        const collectedAt = normalizeIntradayCollectedAtMs(pt.collectedAt);
+        const sortTsMs = collectedAt !== null ? collectedAt : slotToUtc8Ms(d, s);
         const slotKey = `${d} ${s}`;
-        if (!seenSlots.has(slotKey)) {
-          seenSlots.add(slotKey);
-          count += 1;
+        const prev = byDateSlot.get(slotKey);
+        if (
+          !prev ||
+          (collectedAt !== null && (prev.collectedAt === null || collectedAt >= prev.collectedAt)) ||
+          (collectedAt === null && prev.collectedAt === null)
+        ) {
+          byDateSlot.set(slotKey, { date: d, slot: s, collectedAt, sortTsMs, snap: pt });
         }
       }
+      if (!byDateSlot.size) continue;
+
+      const deduped = [...byDateSlot.values()].sort(compareIntradayPointTime);
+      const linkInfo =
+        !workId && hasLink
+          ? link.get(`${groupStr}|${platformStr}|${workId}`) ||
+            link.get(`${platformStr}|${workId}`) ||
+            null
+          : null;
+      const contentKey = linkInfo && linkInfo.contentKey != null ? linkInfo.contentKey : null;
+
+      let prevValues = null;
+      for (let i = 0; i < deduped.length; i++) {
+        const point = deduped[i];
+        const play = hasOwn(point.snap, "play") ? fastNormalizeMetric(point.snap.play) : null;
+        const like = hasOwn(point.snap, "like") ? fastNormalizeMetric(point.snap.like) : null;
+        const comment = hasOwn(point.snap, "comment")
+          ? fastNormalizeMetric(point.snap.comment)
+          : null;
+        const playDelta =
+          prevValues && play !== null && prevValues.play !== null
+            ? play - prevValues.play
+            : null;
+        const likeDelta =
+          prevValues && like !== null && prevValues.like !== null
+            ? like - prevValues.like
+            : null;
+        const commentDelta =
+          prevValues && comment !== null && prevValues.comment !== null
+            ? comment - prevValues.comment
+            : null;
+        prevValues = { play, like, comment };
+
+        if (fromStr && point.date < fromStr) continue;
+        if (toStr && point.date > toStr) continue;
+
+        const hasDelta =
+          (playDelta !== null && playDelta !== 0) ||
+          (likeDelta !== null && likeDelta !== 0) ||
+          (commentDelta !== null && commentDelta !== 0);
+        const item = {
+          sortTsMs: point.sortTsMs,
+          date: point.date,
+          slot: point.slot,
+          hasDelta,
+        };
+        const bucketKey = buildIntradaySlimBucketKey(
+          platformStr,
+          groupStr,
+          workId,
+          contentKey,
+          point.date
+        );
+        const bucket = buckets.get(bucketKey);
+        if (!bucket) {
+          buckets.set(bucketKey, {
+            count: 1,
+            deltaCount: hasDelta ? 1 : 0,
+            first: item,
+            last: item,
+          });
+        } else {
+          bucket.count += 1;
+          if (hasDelta) bucket.deltaCount += 1;
+          if (compareIntradayPointTime(item, bucket.first) < 0) {
+            bucket.first = item;
+          }
+          if (compareIntradayPointTime(item, bucket.last) >= 0) {
+            bucket.last = item;
+          }
+        }
+      }
+    }
+  }
+
+  let count = 0;
+  for (const bucket of buckets.values()) {
+    if (bucket.count === 1) {
+      count += 1;
+    } else {
+      count +=
+        bucket.deltaCount +
+        (bucket.first.hasDelta ? 0 : 1) +
+        (bucket.last.hasDelta ? 0 : 1);
     }
   }
   return count;
@@ -3881,7 +4137,7 @@ function buildSchemaSheet(dynamicSchemaEntries) {
       "作品时段明细",
       "时段",
       "slot",
-      "分时段槽键（HH:mm，UTC+8）。自动采集为定时槽时刻，手动采集按实际采集时刻向下取整到整点（HH:00），同槽重复采集覆盖。",
+      "分时段槽键（HH:mm，UTC+8）。自动采集为定时槽时刻，手动采集按实际采集时刻向下取整到整点（HH:00），同槽重复采集覆盖。默认只保留有增量的快照和每个作品每天的首末两条（按平台、分组、作品ID或内容ID、日期分桶；传 intradayFull: true 可导出全部快照），增量与距上次小时数按原始相邻快照计算，不因省略行而重算。",
     ],
     [
       "作品时段明细",
@@ -3965,25 +4221,25 @@ function buildSchemaSheet(dynamicSchemaEntries) {
       "作品时段明细",
       "播放较上次增量",
       "playDelta",
-      "当前时段累计播放 − 该作品上一次有效分时段快照的累计播放；首次记录或任一端缺失为空。",
+      "当前时段累计播放 − 该作品上一次有效分时段快照的累计播放（增量与距上次小时数按原始相邻快照计算，不因默认精简省略行而重算）；首次记录或任一端缺失为空。",
     ],
     [
       "作品时段明细",
       "点赞较上次增量",
       "likeDelta",
-      "当前时段累计点赞 − 该作品上一次有效分时段快照的累计点赞；首次记录或任一端缺失为空。",
+      "当前时段累计点赞 − 该作品上一次有效分时段快照的累计点赞（增量与距上次小时数按原始相邻快照计算，不因默认精简省略行而重算）；首次记录或任一端缺失为空。",
     ],
     [
       "作品时段明细",
       "评论较上次增量",
       "commentDelta",
-      "当前时段累计评论 − 该作品上一次有效分时段快照的累计评论；首次记录或任一端缺失为空。",
+      "当前时段累计评论 − 该作品上一次有效分时段快照的累计评论（增量与距上次小时数按原始相邻快照计算，不因默认精简省略行而重算）；首次记录或任一端缺失为空。",
     ],
     [
       "作品时段明细",
       "距上次小时数",
       "hoursSincePrev",
-      "本次采集时间与该作品上一次分时段快照采集时间的间隔小时数（保留 2 位小数）；首次记录或时间缺失/倒退为空。",
+      "本次采集时间与该作品上一次原始相邻分时段快照采集时间的间隔小时数（保留 2 位小数）；默认只保留有增量的快照和每个作品每天的首末两条，增量与距上次小时数按原始相邻快照计算（不因省略行而重算）；首次记录或时间缺失/倒退为空。",
     ],
 
     // 3. 作品跨平台汇总
@@ -4275,7 +4531,7 @@ function buildSchemaSheet(dynamicSchemaEntries) {
       "导出信息",
       "值",
       "value",
-      "本次导出的元信息取值（导出时间、日期范围、应用版本、账号/作品/内容/未关联计数及分析周期 analysisPeriod；作品数与未关联作品数沿用作品跨平台汇总的去重与关联口径）。",
+      "本次导出的元信息取值（导出时间、日期范围、应用版本、账号/作品/内容/未关联计数、分析周期 analysisPeriod 及作品时段明细精简/完整行数说明；作品数与未关联作品数沿用作品跨平台汇总的去重与关联口径）。",
     ]
   );
 
@@ -4287,7 +4543,18 @@ function buildSchemaSheet(dynamicSchemaEntries) {
 }
 
 /** Sheet 7: 导出信息 */
-function buildMetaSheet({ exportedAt, from, to, appVersion, counts, analysisPeriod, group }) {
+function buildMetaSheet({
+  exportedAt,
+  from,
+  to,
+  appVersion,
+  counts,
+  analysisPeriod,
+  group,
+  workIntradayRawRows,
+  workIntradayExportedRows,
+  intradayFull,
+}) {
   const aoa = [META_HEADERS.map(sanitizeTextCell)];
   aoa.push(
     [sanitizeTextCell("导出时间"), sanitizeTextCell(exportedAt)],
@@ -4299,6 +4566,18 @@ function buildMetaSheet({ exportedAt, from, to, appVersion, counts, analysisPeri
     [sanitizeTextCell("未关联作品数"), sanitizeNumberCell(counts.unlinkedWorks)],
     [sanitizeTextCell("analysisPeriod"), sanitizeNumberCell(analysisPeriod)]
   );
+  const rawIntraday =
+    typeof workIntradayRawRows === "number" && Number.isFinite(workIntradayRawRows)
+      ? workIntradayRawRows
+      : counts.workIntradayRows;
+  const exportedIntraday =
+    typeof workIntradayExportedRows === "number" && Number.isFinite(workIntradayExportedRows)
+      ? workIntradayExportedRows
+      : counts.workIntradayRows;
+  const intradayDesc = intradayFull
+    ? `原始 ${rawIntraday} 行 → 导出 ${exportedIntraday} 行（完整）`
+    : `原始 ${rawIntraday} 行 → 导出 ${exportedIntraday} 行（默认精简：只保留有增量的快照和每个作品每天的首末两条）`;
+  aoa.push([sanitizeTextCell("时段明细"), sanitizeTextCell(intradayDesc)]);
   const groupName = typeof group === "string" ? group.trim() : "";
   if (groupName) {
     aoa.push([sanitizeTextCell("导出分组"), sanitizeTextCell(groupName)]);
@@ -4470,6 +4749,7 @@ function buildStatsAnalysisData(options = {}, depsArg) {
  * @param {string} [options.to]         截止日期 YYYY-MM-DD（含），默认最新有数据日
  * @param {string[]} [options.groups]   可选，仅导出指定分组
  * @param {number} [options.maxRows]    可选，单 sheet 数据行上限（默认 200000）
+ * @param {boolean} [options.intradayFull] 可选，为 true 时导出全部作品时段明细快照（默认精简）
  * @param {number|Date} [options.now]   可选，注入导出时间
  * @param {string} [options.appVersion] 可选，注入应用版本
  * @param {string} [options.pushDataDir] 可选，注入 pushData 目录
@@ -4482,6 +4762,7 @@ function buildStatsWorkbookData(options = {}, deps) {
     opts.to
   );
   const maxRows = resolveMaxRows(opts.maxRows);
+  const intradayFull = Boolean(opts.intradayFull);
 
   const earlyIo = resolveIoDeps(opts, deps);
   const earlyNowVal = earlyIo.now !== undefined ? earlyIo.now : Date.now();
@@ -4550,7 +4831,10 @@ function buildStatsWorkbookData(options = {}, deps) {
     const estWorkIntradayRows = countWorkIntradayRows(
       outputIntradayEntries,
       resolvedFrom,
-      resolvedTo
+      resolvedTo,
+      null,
+      null,
+      { intradayFull }
     );
     if (estWorkIntradayRows > maxRows) {
       throw createRowLimitError(estWorkIntradayRows, maxRows, "作品时段明细");
@@ -4592,7 +4876,8 @@ function buildStatsWorkbookData(options = {}, deps) {
       resolvedFrom,
       resolvedTo,
       link,
-      deletedFilter
+      deletedFilter,
+      { intradayFull }
     );
     if (estWorkIntradayRows > maxRows) {
       throw createRowLimitError(estWorkIntradayRows, maxRows, "作品时段明细");
@@ -4636,7 +4921,7 @@ function buildStatsWorkbookData(options = {}, deps) {
   );
   const workDailyAoa = formatWorkDailyAoa(workDailyRows);
   const recent7From = shiftDateStr(resolvedTo, -(NEW_WORKS_FIRST_24H_DAYS - 1));
-  const { sheetRows: workIntradayRows, analysisRows: intradayAnalysisRows } =
+  const { sheetRows: rawWorkIntradayRows, analysisRows: intradayAnalysisRows } =
     collectWorkIntradayStructured(outputIntradayEntries, link, {
       from: resolvedFrom,
       to: resolvedTo,
@@ -4646,6 +4931,9 @@ function buildStatsWorkbookData(options = {}, deps) {
       analysisTo: resolvedTo,
       deletedFilter,
     });
+  const workIntradayRows = intradayFull
+    ? rawWorkIntradayRows
+    : slimWorkIntradayRows(rawWorkIntradayRows);
   const workIntradayAoa = formatWorkIntradayAoa(workIntradayRows);
   const contentSummary = buildContentSummarySheet(summaryRows, dataset.groupOrderMap);
   const platformDaily = buildPlatformDailySheet(workDailyRows, dataset.groupOrderMap);
@@ -4817,6 +5105,9 @@ function buildStatsWorkbookData(options = {}, deps) {
     counts,
     analysisPeriod,
     group: effectiveSingleGroup || "",
+    workIntradayRawRows: rawWorkIntradayRows.length,
+    workIntradayExportedRows: workIntradayRows.length,
+    intradayFull,
   });
 
   const sheets = {
@@ -5633,6 +5924,7 @@ module.exports = {
   resolveDeleteContentSnapshots,
   countWorkDailyRows,
   countWorkIntradayRows,
+  slimWorkIntradayRows,
   computeWorkCountsFromSummaryRows,
   buildContentSummaryData,
   buildContentTrendData,
