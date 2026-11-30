@@ -820,6 +820,47 @@ export async function fillBjhDescription(
 
 // 发布前终检：百家号在视频解析完成后可能异步把文件名回填进作品描述。
 // 这里只做完全相等校验，不等则走 fillBjhDescription 清空重写（绝不追加），仍不等抛确定性失败中止发布。
+// 2026-11-30：作品描述里的话题即使写成 #xx#，只要不是用编辑器「# 话题」插入的实体，
+// 点「发布」后都会弹「作品描述中存在未匹配的话题/@内容」（不处理 / 自动匹配），发布被拦下。
+// 在 timeoutMs 内找该弹窗，找到就点 buttonText 对应按钮；返回是否命中。
+async function clickBjhUnmatchedTopicDialog(page, buttonText, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await page
+      .evaluate(function (btnText) {
+        function visible(el) {
+          if (!el) return false;
+          var r = el.getBoundingClientRect();
+          var st = window.getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && st.visibility !== "hidden" && st.display !== "none";
+        }
+        var roots = Array.prototype.slice.call(
+          document.querySelectorAll(".cheetah-modal-content, .cheetah-modal, [role='dialog']")
+        );
+        for (var i = 0; i < roots.length; i++) {
+          var root = roots[i];
+          if (!visible(root)) continue;
+          var text = (root.innerText || root.textContent || "").replace(/\s+/g, "");
+          if (text.indexOf("未匹配的话题") < 0) continue;
+          var btns = root.querySelectorAll("button");
+          for (var j = 0; j < btns.length; j++) {
+            var t = (btns[j].innerText || btns[j].textContent || "").replace(/\s+/g, "");
+            if (t === btnText && visible(btns[j])) {
+              btns[j].click();
+              return { found: true, clicked: true };
+            }
+          }
+          return { found: true, clicked: false };
+        }
+        return { found: false, clicked: false };
+      }, buttonText)
+      .catch(() => ({ found: false, clicked: false }));
+    if (res.found) return res;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  return { found: false, clicked: false };
+}
+
 export async function ensureBjhDescription(
   page,
   desc,
@@ -1111,6 +1152,66 @@ export default async function (page, data, window, event) {
     console.log(
       `[bjh] 点击「${actionText}」at (${Math.round(cx)}, ${Math.round(cy)})（只点一次）`
     );
+
+    // 未匹配话题弹窗：先点「自动匹配」；若页面仍停在编辑页（地址未变、无成功提示、发布按钮仍在），
+    // 说明发布被弹窗拦下、并未发出，此时补点一次「发布」；再弹则点「不处理」照原文发布。最多补点一次。
+    if (!isDraftMode) {
+      const dlg1 = await clickBjhUnmatchedTopicDialog(page, "自动匹配", 3000);
+      if (dlg1.found) {
+        console.warn(`[bjh] 出现「未匹配的话题/@内容」弹窗，点击「自动匹配」 clicked=${dlg1.clicked}`);
+        if (!dlg1.clicked) {
+          throw createBjhDeterministicError(
+            "百家号弹出「作品描述中存在未匹配的话题/@内容」，但没找到「自动匹配」按钮，未发布；请到页面手动处理",
+            "BJH_UNMATCHED_TOPIC"
+          );
+        }
+        let navigated = false;
+        let successToast = false;
+        const waitEnd = Date.now() + 8000;
+        while (Date.now() < waitEnd) {
+          await new Promise((r) => setTimeout(r, 500));
+          if (readPageUrl(page) !== urlBefore) { navigated = true; break; }
+          successToast = await page
+            .evaluate(function () {
+              var el = document.querySelector(".cheetah-message.cheetah-message-top");
+              return !!el && /成功/.test(el.innerText || el.textContent || "");
+            })
+            .catch(() => false);
+          if (successToast) break;
+        }
+        const stillOnForm =
+          !navigated &&
+          !successToast &&
+          (await page
+            .evaluate(function (x, y) {
+              var el = document.elementFromPoint(x, y);
+              var btn = el && el.closest ? el.closest("button") : null;
+              return !!btn && /发布/.test(btn.innerText || btn.textContent || "");
+            }, cx, cy)
+            .catch(() => false));
+        console.log(
+          `[bjh] 自动匹配后: navigated=${navigated} successToast=${successToast} stillOnForm=${stillOnForm}`
+        );
+        if (stillOnForm) {
+          const descAfter = await readBjhDescSnapshot(page).catch(() => null);
+          console.log(
+            `[bjh] 自动匹配后作品描述=${JSON.stringify(descAfter?.normText || "")} 计数器=${JSON.stringify(descAfter?.counterText || "")}`
+          );
+          await page.mouse.click(cx, cy, { delay: 80 });
+          console.log(`[bjh] 自动匹配后补点「发布」一次`);
+          const dlg2 = await clickBjhUnmatchedTopicDialog(page, "不处理", 3000);
+          if (dlg2.found) {
+            console.warn(`[bjh] 补点后仍弹未匹配话题弹窗，点击「不处理」 clicked=${dlg2.clicked}`);
+            if (!dlg2.clicked) {
+              throw createBjhDeterministicError(
+                "百家号补点发布后仍弹「未匹配的话题/@内容」且找不到「不处理」按钮，未发布；请到页面手动处理",
+                "BJH_UNMATCHED_TOPIC"
+              );
+            }
+          }
+        }
+      }
+    }
 
     let msg = null;
     try {
