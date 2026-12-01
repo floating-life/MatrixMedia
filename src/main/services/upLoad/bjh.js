@@ -918,6 +918,333 @@ export async function ensureBjhDescription(
   };
 }
 
+/**
+ * 百家号视频发布页封面区选择器【待真机校准】。
+ * 2026-12-01：进度条消失后仍会弹出「请添加横版封面」，说明自动抽帧可能还没落成封面图。
+ * container / progress 沿用现有上传进度等待；封面图节点位置未经真机 DOM 核对。
+ * diagnosticSelector 只用于容器找不到时的诊断，不能当作放行条件。
+ */
+export const BJH_COVER_SELECTORS = Object.freeze({
+  containerSelector: "#cover-tabs-container",
+  diagnosticSelector: "#cover-tabs-container, [id*='cover'], [class*='cover']",
+  progressSelector: ".cheetah-progress-inner",
+});
+
+export const BJH_COVER_READY_TIMEOUT_MS = 90 * 1000;
+export const BJH_COVER_READY_INTERVAL_MS = 2000;
+
+/** 固定文案。未点击发布，故意不打 noRetry，外层可以按现有规则重试。 */
+export const BJH_COVER_NOT_READY_MESSAGE =
+  "百家号横版封面未生成（等待 90s），未点击发布，可安全重发";
+
+export function createBjhCoverNotReadyError() {
+  const err = new Error(BJH_COVER_NOT_READY_MESSAGE);
+  err.bjhCoverNotReady = true;
+  return err;
+}
+
+/**
+ * 判断封面区是否已有可用横版封面。纯函数，不点击、不改 DOM。
+ * 必须自包含（不引用模块内其他绑定），上传流程会把它序列化进页面执行。
+ *
+ * 就绪：容器内有可见 img，且 src 非空、不是 data: 空图；或元素已设置背景图。
+ * 进度条仍可见时不算就绪。容器不存在不算就绪（调用方超时后打诊断，不得放行）。
+ *
+ * @param {Document} doc
+ * @param {typeof BJH_COVER_SELECTORS} [cfg]
+ */
+export function bjhCoverReadyState(doc, cfg) {
+  cfg = cfg || {};
+  var containerSelector = cfg.containerSelector || "#cover-tabs-container";
+  var progressSelector = cfg.progressSelector || ".cheetah-progress-inner";
+
+  function emptyState(reason, containerFound, imgs, backgroundSet) {
+    return {
+      ready: false,
+      reason: reason,
+      containerFound: !!containerFound,
+      imgs: imgs || [],
+      backgroundSet: !!backgroundSet,
+    };
+  }
+  function isEmptyDataImage(src) {
+    var s = String(src || "").replace(/\s+/g, "");
+    if (s.toLowerCase().indexOf("data:") !== 0) return false;
+    var comma = s.indexOf(",");
+    var payload = comma < 0 ? "" : s.slice(comma + 1);
+    if (!payload) return true;
+    if (payload.length < 32) return true;
+    if (payload.indexOf("R0lGODlhAQAB") !== -1) return true;
+    if (payload.indexOf("iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB") !== -1) return true;
+    return false;
+  }
+  function isUsableImgSrc(src) {
+    var s = String(src || "").trim();
+    if (!s) return false;
+    if (s.toLowerCase().indexOf("data:") === 0) return !isEmptyDataImage(s);
+    if (s.toLowerCase() === "about:blank") return false;
+    return true;
+  }
+  function readImgSrc(img) {
+    if (!img) return "";
+    var attr = null;
+    if (img.getAttribute) attr = img.getAttribute("src");
+    if (attr != null && String(attr).trim() === "") return "";
+    if (attr == null || String(attr).trim() === "") {
+      if (typeof img.src === "string") return String(img.src).trim();
+      return "";
+    }
+    var raw = String(attr).trim();
+    if (raw.toLowerCase().indexOf("data:") === 0) return raw;
+    if (typeof img.src === "string" && img.src.trim()) return img.src.trim();
+    return raw;
+  }
+  function isShown(el) {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    var r = el.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        var st = getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) {
+          return false;
+        }
+      } catch (e) {
+        /* 样式读不到时只看盒子 */
+      }
+    }
+    return true;
+  }
+  function cssUrl(bg) {
+    var s = String(bg || "");
+    var idx = s.toLowerCase().indexOf("url(");
+    if (idx < 0) return "";
+    var rest = s.slice(idx + 4).replace(/^\s+/, "");
+    var quote = "";
+    if (rest.charAt(0) === '"' || rest.charAt(0) === "'") {
+      quote = rest.charAt(0);
+      rest = rest.slice(1);
+      var end = rest.indexOf(quote);
+      return end < 0 ? rest : rest.slice(0, end);
+    }
+    var end2 = rest.indexOf(")");
+    return (end2 < 0 ? rest : rest.slice(0, end2)).replace(/\s+$/, "");
+  }
+  function backgroundOf(el) {
+    if (!el) return "";
+    var inline = el.style && el.style.backgroundImage;
+    if (inline && inline !== "none") return String(inline);
+    if (typeof getComputedStyle === "function") {
+      try {
+        var st = getComputedStyle(el);
+        if (st && st.backgroundImage && st.backgroundImage !== "none") {
+          return String(st.backgroundImage);
+        }
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    return "";
+  }
+  function listImgs(container) {
+    var imgs = [];
+    if (!container || typeof container.querySelectorAll !== "function") return imgs;
+    var nodes = container.querySelectorAll("img");
+    var n = nodes && typeof nodes.length === "number" ? nodes.length : 0;
+    for (var i = 0; i < n && imgs.length < 20; i++) {
+      var src = readImgSrc(nodes[i]);
+      imgs.push({
+        src: String(src || "").slice(0, 180),
+        visible: isShown(nodes[i]),
+        usable: isShown(nodes[i]) && isUsableImgSrc(src),
+      });
+    }
+    return imgs;
+  }
+  function hasBackground(container) {
+    if (!container) return false;
+    var nodes = [container];
+    if (typeof container.querySelectorAll === "function") {
+      var extra = container.querySelectorAll("*");
+      var n = extra && typeof extra.length === "number" ? extra.length : 0;
+      for (var i = 0; i < n && nodes.length < 200; i++) nodes.push(extra[i]);
+    }
+    for (var j = 0; j < nodes.length; j++) {
+      if (isUsableImgSrc(cssUrl(backgroundOf(nodes[j])))) return true;
+    }
+    return false;
+  }
+
+  if (!doc || typeof doc.querySelector !== "function") {
+    return emptyState("container-missing", false, [], false);
+  }
+  var container = null;
+  try {
+    container = doc.querySelector(containerSelector);
+  } catch (e) {
+    container = null;
+  }
+  if (!container) return emptyState("container-missing", false, [], false);
+
+  if (typeof container.querySelectorAll === "function") {
+    try {
+      var progresses = container.querySelectorAll(progressSelector);
+      var pn = progresses && typeof progresses.length === "number" ? progresses.length : 0;
+      for (var p = 0; p < pn; p++) {
+        if (isShown(progresses[p])) {
+          return emptyState("progress", true, listImgs(container), false);
+        }
+      }
+    } catch (e2) {
+      /* 进度条选择器无效时继续看封面图 */
+    }
+  } else if (typeof container.querySelector === "function") {
+    var oneProgress = null;
+    try {
+      oneProgress = container.querySelector(progressSelector);
+    } catch (e3) {
+      oneProgress = null;
+    }
+    if (oneProgress && isShown(oneProgress)) {
+      return emptyState("progress", true, [], false);
+    }
+  }
+
+  var imgs = listImgs(container);
+  for (var i = 0; i < imgs.length; i++) {
+    if (imgs[i].usable) {
+      return {
+        ready: true,
+        reason: "img",
+        containerFound: true,
+        imgs: imgs,
+        backgroundSet: false,
+      };
+    }
+  }
+  if (hasBackground(container)) {
+    return {
+      ready: true,
+      reason: "background",
+      containerFound: true,
+      imgs: imgs,
+      backgroundSet: true,
+    };
+  }
+  return emptyState("no-cover", true, imgs, false);
+}
+
+/**
+ * 容器缺失或超时时的诊断。纯函数，自包含。outerHTML 最多 1500 字。
+ * @param {Document} doc
+ * @param {typeof BJH_COVER_SELECTORS} [cfg]
+ */
+export function collectBjhCoverDiagnostics(doc, cfg) {
+  cfg = cfg || {};
+  var containerSelector = cfg.containerSelector || "#cover-tabs-container";
+  var diagnosticSelector =
+    cfg.diagnosticSelector || "#cover-tabs-container, [id*='cover'], [class*='cover']";
+  var container = null;
+  var nodes = [];
+  if (doc && typeof doc.querySelector === "function") {
+    try {
+      container = doc.querySelector(containerSelector);
+    } catch (e) {
+      container = null;
+    }
+  }
+  if (doc && typeof doc.querySelectorAll === "function") {
+    try {
+      var found = doc.querySelectorAll(diagnosticSelector);
+      var n = found && typeof found.length === "number" ? found.length : 0;
+      for (var i = 0; i < n && nodes.length < 4; i++) nodes.push(found[i]);
+    } catch (e2) {
+      nodes = [];
+    }
+  }
+  if (!nodes.length && container) nodes = [container];
+  var html = "";
+  for (var h = 0; h < nodes.length && html.length < 1500; h++) {
+    var piece = String((nodes[h] && nodes[h].outerHTML) || "");
+    if (!piece && nodes[h] && nodes[h].innerHTML) piece = String(nodes[h].innerHTML);
+    html += piece.slice(0, 1500 - html.length);
+  }
+  if (!html && doc && doc.body) {
+    html = String(doc.body.outerHTML || doc.body.innerHTML || "").slice(0, 1500);
+  }
+  html = html.slice(0, 1500);
+  var scope = container || doc;
+  var imgs = [];
+  if (scope && typeof scope.querySelectorAll === "function") {
+    try {
+      var imgNodes = scope.querySelectorAll("img");
+      var inum = imgNodes && typeof imgNodes.length === "number" ? imgNodes.length : 0;
+      for (var j = 0; j < inum && imgs.length < 20; j++) {
+        var img = imgNodes[j];
+        var src = "";
+        if (img && img.getAttribute && img.getAttribute("src") != null) {
+          src = String(img.getAttribute("src") || "");
+        } else if (img && img.src) src = String(img.src);
+        imgs.push(src.slice(0, 180));
+      }
+    } catch (e3) {
+      imgs = [];
+    }
+  }
+  return { outerHTML: html, imgs: imgs, containerFound: !!container };
+}
+
+function buildBjhPageFn(source, callExpr) {
+  return new Function("cfg", "var fn = (" + source + ");\n" + callExpr);
+}
+
+/**
+ * 进度条消失后轮询封面是否生成。超时不点击发布/存草稿。
+ * 抛出的错误不是 createBjhDeterministicError：bjhClickDispatched 仍为 false，外层可以重试。
+ */
+export async function waitForBjhHorizontalCover(page, options) {
+  const timeoutMs =
+    options && options.timeoutMs != null ? options.timeoutMs : BJH_COVER_READY_TIMEOUT_MS;
+  const intervalMs =
+    options && options.intervalMs != null ? options.intervalMs : BJH_COVER_READY_INTERVAL_MS;
+  const selectors = BJH_COVER_SELECTORS;
+  const checkFn = buildBjhPageFn(
+    bjhCoverReadyState.toString(),
+    "return fn(document, cfg);"
+  );
+  const diagFn = buildBjhPageFn(
+    collectBjhCoverDiagnostics.toString(),
+    "return fn(document, cfg);"
+  );
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  console.log(
+    `[bjh][cover] 等待横版封面就绪（间隔 ${intervalMs}ms，最长 ${Math.round(timeoutMs / 1000)}s）`
+  );
+  let last = null;
+  while (true) {
+    last = await page.evaluate(checkFn, selectors);
+    if (last && last.ready) {
+      console.log(`[bjh][cover] 横版封面已就绪 reason=${last.reason}`);
+      return last;
+    }
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(intervalMs);
+  }
+  let diag = null;
+  try {
+    diag = await page.evaluate(diagFn, selectors);
+  } catch (e) {
+    console.warn(
+      `[bjh][cover] 采集封面区诊断失败: ${(e && e.message) || e}`
+    );
+  }
+  const html = diag && diag.outerHTML ? String(diag.outerHTML).slice(0, 1500) : "";
+  const imgs = diag && diag.imgs ? diag.imgs : (last && last.imgs) || [];
+  console.warn(`[bjh][cover] 封面未就绪，封面区 outerHTML=${html}`);
+  console.warn(`[bjh][cover] 封面未就绪，img 列表=${JSON.stringify(imgs)}`);
+  throw createBjhCoverNotReadyError();
+}
+
 export default async function (page, data, window, event) {
   // 发布模式下一旦派发过点击，后续任何异常都无法排除已发出 → 外层不得整体重试（宁漏勿重）
   let bjhClickDispatched = false;
@@ -1094,7 +1421,10 @@ export default async function (page, data, window, event) {
     ).catch((e) =>
       console.warn("[bjh] 进度条等待超时，强行继续:", e?.message || e)
     );
-    console.log("[bjh] 视频上传进度条已消失，准备点击");
+    console.log("[bjh] 视频上传进度条已消失，检查横版封面是否就绪");
+    // 封面未生成就不点发布/存草稿。这里抛普通 Error（bjhCoverNotReady），不打 noRetry：
+    // 尚未点击，外层可按现有规则重试。与下面 bjhClickDispatched=true 之后的宁漏勿重区分开。
+    await waitForBjhHorizontalCover(page);
 
     // 2026-11-22 线上事故：成功提示图标不是 info-circle 时被当失败，循环连点「发布」，
     // 同一视频被发了 5 次。规则（宁漏勿重）：发布与存草稿都只点一次，点过之后任何失败
@@ -1288,6 +1618,7 @@ export default async function (page, data, window, event) {
       extraPayload:
         // 1) 发布/存草稿一旦派发过点击，任何失败（含「请添加横版封面」等校验提示）都不整体重试（宁漏勿重）；
         // 2) 作品描述写入/校验等确定性失败同样标记 noRetry，避免外层 5 次重复上传视频。
+        // 3) 点击前封面闸门失败（bjhCoverNotReady）不在这里：没点过，noRetry 保持 false，允许外层重试。
         noRetry ? { noRetry: true } : {},
     });
     console.error("百家号发布失败:", err);

@@ -304,10 +304,30 @@ async function uploadDyCustomCover(page, coverPath) {
 }
 
 /**
- * 抖音横版封面（4:3）DOM 选择器集中配置【未经真机校准，待真机存草稿核对】。
+ * 抖音横版封面（4:3）DOM 选择器集中配置【2026-12-01 真机校准】。
+ *
+ * creator.douyin.com 发布页封面区（类名后缀是哈希，会变，只能用前缀/包含匹配）：
+ *   div.coverControl-*                  一个槽位（竖、横各一个，左竖右横）
+ *     div.cover-*                       可点击方块，点它才弹出 .dy-creator-content-modal-wrap
+ *       div.background-* > img          当前封面图（src 用于设置前后对比）
+ *       div.filter-* > svg + div.title-* 「选择封面」
+ *     div.controlContainer-*
+ *       div.cover-tip-*                 「横封面4:3」/「竖封面3:4」
+ *                                       只是文字标签，点它没有任何反应
+ *
+ * 最优先入口：可见的 cover-tip（去空白后文本含「横封面」或「4:3」）
+ * → closest(coverControl) → 其中第一个类名以 cover- 开头、且不是 cover-tip 的方块。
+ * 点方块后弹窗默认停在「设置横封面」，文案含
+ * 「上传封面 点击上传文件或拖拽文件到这里 … 完成」（已有 alreadyOnUpload 分支可直接用）。
  * 修改选择器只需改本对象；任意步骤失败都会输出封面区 outerHTML 片段、图片列表与诊断截图。
  */
 export const DY_HORIZONTAL_COVER_SELECTORS = Object.freeze({
+  // 2026-12-01 真机：槽位容器 / 文字标签 / 可点击方块 / 方块内「选择封面」
+  coverControlSelector: '[class*="coverControl"]',
+  coverTipSelector: '[class*="cover-tip"]',
+  coverSquareSelector: '[class^="cover-"]',
+  coverTitleSelector: 'div[class^="title-"]',
+  horizontalTipKeywords: ["横封面", "4:3", "4：3"],
   // 横版封面槽位优先选择器（按类名特征定位）
   slotSelectors: [
     '[class*="horizontal" i][class*="cover" i]',
@@ -412,6 +432,314 @@ async function dumpDyHorizontalCoverDiagnostics(page, stage, { data, window } = 
 }
 
 /**
+ * 在发布页 document 里定位抖音横版封面(4:3)的点击方块与槽位容器。
+ * 纯函数：不点击、不改 DOM。供 node 单测直接调用；上传流程把它序列化进页面执行。
+ * 必须自包含（不引用模块内其他绑定），否则 page.evaluate 进不了页面。
+ *
+ * @param {Document} doc
+ * @param {typeof DY_HORIZONTAL_COVER_SELECTORS} cfg
+ * @returns {{
+ *   ok: boolean,
+ *   strategy?: string,
+ *   target?: Element,
+ *   slotContainer?: Element,
+ *   slotSrcBefore?: string,
+ *   allCoverSrcs: string[],
+ * }}
+ */
+export function locateDyHorizontalCoverTarget(doc, cfg) {
+  cfg = cfg || {};
+  var allCoverSrcs = [];
+  if (!doc || typeof doc.querySelectorAll !== "function") {
+    return { ok: false, allCoverSrcs: allCoverSrcs };
+  }
+
+  function norm(t) {
+    return String(t || "").replace(/\s+/g, "").trim();
+  }
+  function toArr(list) {
+    if (!list) return [];
+    if (typeof list.length === "number") {
+      var out = [];
+      for (var i = 0; i < list.length; i++) out.push(list[i]);
+      return out;
+    }
+    return [];
+  }
+  function classTokens(el) {
+    if (!el) return [];
+    var raw = "";
+    if (typeof el.className === "string") raw = el.className;
+    else if (el.className && typeof el.className.baseVal === "string") raw = el.className.baseVal;
+    else if (el.getAttribute) {
+      var got = el.getAttribute("class");
+      if (got) raw = String(got);
+    }
+    if (!raw) return [];
+    return raw.split(/\s+/);
+  }
+  function isCoverTipEl(el) {
+    var tokens = classTokens(el);
+    for (var i = 0; i < tokens.length; i++) {
+      if (tokens[i].indexOf("cover-tip") === 0) return true;
+    }
+    return false;
+  }
+  function isCoverSquareEl(el) {
+    if (!el || isCoverTipEl(el)) return false;
+    var tokens = classTokens(el);
+    for (var i = 0; i < tokens.length; i++) {
+      if (tokens[i].indexOf("cover-") === 0) return true;
+    }
+    return false;
+  }
+  function isVisibleBox(el, minW, minH) {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    var r = el.getBoundingClientRect();
+    if (!r || r.width < minW || r.height < minH) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        var st = getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+      } catch (e) {
+        /* 样式读不到时只看盒子 */
+      }
+    }
+    return true;
+  }
+  function findCoverSquare(control) {
+    if (!control || typeof control.querySelectorAll !== "function") return null;
+    var selector = cfg.coverSquareSelector || '[class^="cover-"]';
+    var nodes = toArr(control.querySelectorAll(selector));
+    for (var i = 0; i < nodes.length; i++) {
+      if (isCoverSquareEl(nodes[i])) return nodes[i];
+    }
+    var all = toArr(control.querySelectorAll("*"));
+    for (var j = 0; j < all.length; j++) {
+      if (isCoverSquareEl(all[j])) return all[j];
+    }
+    return null;
+  }
+  function coverControlOf(el) {
+    if (!el || typeof el.closest !== "function") return null;
+    var sel = cfg.coverControlSelector || '[class*="coverControl"]';
+    try {
+      return el.closest(sel);
+    } catch (e) {
+      return null;
+    }
+  }
+  function retarget(hit, strategy) {
+    if (!hit) return null;
+    var control = coverControlOf(hit);
+    if (control) {
+      var square = findCoverSquare(control);
+      if (!square) return null;
+      var strategyName = strategy;
+      if (square !== hit && strategy.indexOf("cover-tip") !== 0) {
+        strategyName = strategy + "+square";
+      }
+      return { target: square, slotContainer: control, strategy: strategyName };
+    }
+    if (isCoverTipEl(hit)) return null;
+    var areaSel = cfg.coverAreaSelector || '[class*="cover"],[class*="Cover"]';
+    var slotContainer = null;
+    if (typeof hit.closest === "function") {
+      try {
+        slotContainer = hit.closest(areaSel);
+      } catch (e) {
+        slotContainer = null;
+      }
+    }
+    if (!slotContainer) slotContainer = hit.parentElement || hit;
+    return { target: hit, slotContainer: slotContainer, strategy: strategy };
+  }
+  function readSrc(img) {
+    if (!img) return "";
+    if (img.src) return String(img.src);
+    if (img.getAttribute) return String(img.getAttribute("src") || "");
+    return "";
+  }
+  function finish(resolved) {
+    var slotContainer = resolved.slotContainer || resolved.target;
+    var imgBefore =
+      slotContainer && typeof slotContainer.querySelector === "function"
+        ? slotContainer.querySelector("img")
+        : null;
+    return {
+      ok: true,
+      strategy: resolved.strategy || "",
+      target: resolved.target,
+      slotContainer: slotContainer,
+      slotSrcBefore: readSrc(imgBefore),
+      allCoverSrcs: allCoverSrcs,
+    };
+  }
+
+  var areaSel = cfg.coverAreaSelector || '[class*="cover"],[class*="Cover"]';
+  var areaNodes = toArr(doc.querySelectorAll(areaSel));
+  for (var a = 0; a < areaNodes.length; a++) {
+    var areaEl = areaNodes[a];
+    if (typeof areaEl.getBoundingClientRect !== "function") continue;
+    var ar = areaEl.getBoundingClientRect();
+    if (!ar || ar.width < 40 || ar.height < 30 || ar.width > 500) continue;
+    var areaImg =
+      typeof areaEl.querySelector === "function" ? areaEl.querySelector("img") : null;
+    var areaSrc = readSrc(areaImg);
+    if (areaSrc) allCoverSrcs.push(areaSrc);
+  }
+
+  // 策略 0（最优先，2026-12-01）：横封面文字标签 → 所属 coverControl 内的可点击方块
+  var tipKeywords = cfg.horizontalTipKeywords || ["横封面", "4:3", "4：3"];
+  var tipSel = cfg.coverTipSelector || '[class*="cover-tip"]';
+  var tips = toArr(doc.querySelectorAll(tipSel));
+  var matchedTips = [];
+  for (var t = 0; t < tips.length; t++) {
+    var tip = tips[t];
+    if (!isVisibleBox(tip, 1, 1)) continue;
+    var tipText = norm(tip.textContent);
+    if (!tipText) continue;
+    if (tipText.indexOf("竖封面") !== -1 && tipText.indexOf("横封面") === -1) continue;
+    var tipHit = false;
+    for (var tk = 0; tk < tipKeywords.length; tk++) {
+      if (tipText.indexOf(norm(tipKeywords[tk])) !== -1) {
+        tipHit = true;
+        break;
+      }
+    }
+    if (tipHit) matchedTips.push(tip);
+  }
+  matchedTips.sort(function (a, b) {
+    var ah = norm(a.textContent).indexOf("横封面") !== -1 ? 0 : 1;
+    var bh = norm(b.textContent).indexOf("横封面") !== -1 ? 0 : 1;
+    if (ah !== bh) return ah - bh;
+    var ar2 = a.getBoundingClientRect();
+    var br2 = b.getBoundingClientRect();
+    return (ar2.left || 0) - (br2.left || 0);
+  });
+  for (var m = 0; m < matchedTips.length; m++) {
+    var resolved0 = retarget(matchedTips[m], "cover-tip-square");
+    if (resolved0) return finish(resolved0);
+  }
+
+  // 策略 1：横封面专属选择器。命中落在 coverControl 内则改点方块；纯文字标签且无容器则跳过。
+  var slotSelectors = cfg.slotSelectors || [];
+  for (var s = 0; s < slotSelectors.length; s++) {
+    var sel = slotSelectors[s];
+    var selNodes = [];
+    try {
+      selNodes = toArr(doc.querySelectorAll(sel));
+    } catch (e) {
+      selNodes = [];
+    }
+    for (var si = 0; si < selNodes.length; si++) {
+      if (!isVisibleBox(selNodes[si], 30, 20)) continue;
+      var resolved1 = retarget(selNodes[si], "selector:" + sel);
+      if (resolved1) return finish(resolved1);
+    }
+  }
+
+  // 策略 2：横封面关键字。同上，cover-tip 没有所属 coverControl 时不点，继续下一策略。
+  var kwSel = areaSel + ", div, span";
+  var kwNodes = [];
+  try {
+    kwNodes = toArr(doc.querySelectorAll(kwSel));
+  } catch (e) {
+    kwNodes = [];
+  }
+  var keywords = cfg.slotTextKeywords || [];
+  var cands = [];
+  for (var c = 0; c < kwNodes.length; c++) {
+    var cand = kwNodes[c];
+    if (!isVisibleBox(cand, 30, 20)) continue;
+    var cr = cand.getBoundingClientRect();
+    if (cr.width > 420 || cr.height > 320) continue;
+    var ctxt = norm(cand.textContent);
+    if (!ctxt || ctxt.length > 32) continue;
+    var kwHit = false;
+    for (var k = 0; k < keywords.length; k++) {
+      if (ctxt.indexOf(norm(keywords[k])) !== -1) {
+        kwHit = true;
+        break;
+      }
+    }
+    if (kwHit) cands.push(cand);
+  }
+  cands.sort(function (a, b) {
+    var aHasImg = a.querySelector && a.querySelector("img") ? 0 : 1;
+    var bHasImg = b.querySelector && b.querySelector("img") ? 0 : 1;
+    if (aHasImg !== bHasImg) return aHasImg - bHasImg;
+    return norm(a.textContent).length - norm(b.textContent).length;
+  });
+  for (var ci = 0; ci < cands.length; ci++) {
+    var resolved2 = retarget(cands[ci], "keyword");
+    if (resolved2) return finish(resolved2);
+  }
+
+  // 策略 3：≥2 个通用封面槽位时取左起第 2 个（横）。文字标签且无 coverControl 则不点。
+  var genericTexts = cfg.genericSlotTexts || ["选择封面", "编辑封面", "更换封面", "修改封面"];
+  var genericPool = toArr(doc.querySelectorAll("div, span"));
+  var genericSlots = [];
+  for (var g = 0; g < genericPool.length; g++) {
+    var gel = genericPool[g];
+    if (!isVisibleBox(gel, 30, 20)) continue;
+    var gt = norm(gel.textContent);
+    var genericHit = false;
+    for (var gi = 0; gi < genericTexts.length; gi++) {
+      if (gt === norm(genericTexts[gi])) {
+        genericHit = true;
+        break;
+      }
+    }
+    if (genericHit) genericSlots.push(gel);
+  }
+  var deduped = [];
+  for (var d = 0; d < genericSlots.length; d++) {
+    var del = genericSlots[d];
+    var containsOther = false;
+    for (var o = 0; o < genericSlots.length; o++) {
+      if (genericSlots[o] !== del && del.contains && del.contains(genericSlots[o])) {
+        containsOther = true;
+        break;
+      }
+    }
+    if (!containsOther) deduped.push(del);
+  }
+  deduped.sort(function (a, b) {
+    return a.getBoundingClientRect().left - b.getBoundingClientRect().left;
+  });
+  if (deduped.length >= 2) {
+    var resolved3 = retarget(deduped[1], "second-generic-slot");
+    if (resolved3) return finish(resolved3);
+  }
+
+  return { ok: false, allCoverSrcs: allCoverSrcs };
+}
+
+function buildHorizontalCoverLocatePageFn(locatorSource) {
+  return new Function(
+    "cfg",
+    "attr",
+    "token",
+    "var locate = (" +
+      locatorSource +
+      ");\n" +
+      "var found = locate(document, cfg);\n" +
+      "if (!found || !found.ok || !found.target) {\n" +
+      "  return { ok: false, allCoverSrcs: (found && found.allCoverSrcs) || [] };\n" +
+      "}\n" +
+      "var slotContainer = found.slotContainer || found.target;\n" +
+      "var target = found.target;\n" +
+      "try { if (slotContainer && slotContainer.setAttribute) slotContainer.setAttribute(attr, token); } catch (e1) {}\n" +
+      "try { if (target && target.setAttribute) target.setAttribute(attr + '-btn', token); } catch (e2) {}\n" +
+      "var imgBefore = slotContainer && slotContainer.querySelector ? slotContainer.querySelector('img') : null;\n" +
+      "var slotSrcBefore = imgBefore && imgBefore.src ? String(imgBefore.src) : '';\n" +
+      "if (target && target.click) target.click();\n" +
+      "return { ok: true, strategy: found.strategy || '', slotSrcBefore: slotSrcBefore, allCoverSrcs: found.allCoverSrcs || [] };\n"
+  );
+}
+
+/**
  * 抖音上传自定义横版封面（4:3，1440×1080 JPEG）。
  * 校验与竖封面同等严格：弹窗必须关闭 且 横封面槽位 img src 相对设置前发生变化；
  * 任何一步失败均采集诊断日志（outerHTML 片段 + 截图）并抛错中止本条抖音发布。
@@ -441,108 +769,11 @@ export async function uploadDyHorizontalCover(
   let stage = "定位横封面槽位";
 
   try {
-    // 1. 定位横封面槽位并记录设置前 src，同时点击打开封面弹窗
+    // 1. 定位横封面方块并记录设置前 src，同时点击打开封面弹窗。
+    //    定位逻辑在 locateDyHorizontalCoverTarget。这里在主进程把函数源码嵌进
+    //    页面函数再交给 page.evaluate，避免页面 CSP 拦截 eval，也避免依赖闭包。
     const locateRes = await page.evaluate(
-      (cfg, attr, token) => {
-        const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
-        const isVisible = (el) => {
-          if (!el) return false;
-          const r = el.getBoundingClientRect();
-          if (r.width < 30 || r.height < 20) return false;
-          if (typeof getComputedStyle === "function") {
-            const st = getComputedStyle(el);
-            if (st && (st.display === "none" || st.visibility === "hidden")) {
-              return false;
-            }
-          }
-          return true;
-        };
-        const allCoverSrcs = [];
-        for (const e of document.querySelectorAll(cfg.coverAreaSelector)) {
-          const r = e.getBoundingClientRect();
-          if (r.width < 40 || r.height < 30 || r.width > 500) continue;
-          const img = e.querySelector("img");
-          if (img && img.src) allCoverSrcs.push(img.src);
-        }
-
-        let target = null;
-        let strategy = "";
-
-        // 策略 1：按横封面专属选择器定位
-        for (const sel of cfg.slotSelectors) {
-          const cand = Array.from(document.querySelectorAll(sel)).find(isVisible);
-          if (cand) {
-            target = cand;
-            strategy = `selector:${sel}`;
-            break;
-          }
-        }
-
-        // 策略 2：按横封面关键字（横封面 / 4:3 等）定位封面区容器
-        if (!target) {
-          const cands = Array.from(
-            document.querySelectorAll(cfg.coverAreaSelector + ", div, span")
-          ).filter((el) => {
-            if (!isVisible(el)) return false;
-            const r = el.getBoundingClientRect();
-            if (r.width > 420 || r.height > 320) return false;
-            const txt = norm(el.textContent);
-            if (!txt || txt.length > 32) return false;
-            return cfg.slotTextKeywords.some((kw) => txt.includes(norm(kw)));
-          });
-          if (cands.length > 0) {
-            // 优先选包含 img 或文案最紧凑的卡片元素
-            cands.sort((a, b) => {
-              const aHasImg = a.querySelector("img") ? 0 : 1;
-              const bHasImg = b.querySelector("img") ? 0 : 1;
-              if (aHasImg !== bHasImg) return aHasImg - bHasImg;
-              return norm(a.textContent).length - norm(b.textContent).length;
-            });
-            target = cands[0];
-            strategy = "keyword";
-          }
-        }
-
-        // 策略 3：同页面存在 ≥2 个通用封面槽位（选择封面/编辑封面），取第 2 个（左→右）
-        if (!target) {
-          const genericSlots = Array.from(
-            document.querySelectorAll("div, span")
-          ).filter((el) => {
-            if (!isVisible(el)) return false;
-            const t = norm(el.textContent);
-            return cfg.genericSlotTexts.includes(t);
-          });
-          // 去重嵌套节点，只保留最内层按钮/槽位
-          const deduped = genericSlots.filter(
-            (el) => !genericSlots.some((o) => o !== el && el.contains(o))
-          );
-          if (deduped.length >= 2) {
-            deduped.sort(
-              (a, b) =>
-                a.getBoundingClientRect().left - b.getBoundingClientRect().left
-            );
-            target = deduped[1];
-            strategy = "second-generic-slot";
-          }
-        }
-
-        if (!target) {
-          return { ok: false, allCoverSrcs };
-        }
-
-        const slotContainer =
-          target.closest(cfg.coverAreaSelector) || target.parentElement || target;
-        slotContainer.setAttribute(attr, token);
-        const imgBefore = slotContainer.querySelector("img");
-        const slotSrcBefore = imgBefore && imgBefore.src ? imgBefore.src : "";
-        target.click();
-        return {
-          ok: true,
-          strategy,
-          slotSrcBefore,
-          allCoverSrcs,
-        };
-      },
+      buildHorizontalCoverLocatePageFn(locateDyHorizontalCoverTarget.toString()),
       DY_HORIZONTAL_COVER_SELECTORS,
       slotAttr,
       slotToken
@@ -557,13 +788,63 @@ export async function uploadDyHorizontalCover(
       ).slice(0, 80)}）`
     );
 
-    // 2. 等待封面弹窗出现
+    // 2. 等待封面弹窗。方块 15s 内没弹出时，再点方块内「选择封面」并等 10s。
     stage = "等待横封面弹窗";
     const modalSel = DY_HORIZONTAL_COVER_SELECTORS.modalSelectors.join(", ");
-    await page.waitForSelector(modalSel, {
-      visible: true,
-      timeout: 15000,
-    });
+    let modalOpened = false;
+    let firstWaitErr = null;
+    try {
+      await page.waitForSelector(modalSel, {
+        visible: true,
+        timeout: 15000,
+      });
+      modalOpened = true;
+    } catch (waitErr) {
+      firstWaitErr = waitErr;
+    }
+    if (!modalOpened) {
+      console.warn(
+        "[dy][cover-h] 点击封面方块后 15s 未出现弹窗，改点方块内「选择封面」"
+      );
+      let retried = false;
+      try {
+        retried = await page.evaluate((cfg, attr, token) => {
+          const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+          const square =
+            document.querySelector(`[${attr}-btn="${token}"]`) ||
+            document.querySelector(`[${attr}="${token}"]`);
+          if (!square || typeof square.querySelectorAll !== "function") return false;
+          const titles = Array.from(
+            square.querySelectorAll(cfg.coverTitleSelector || 'div[class^="title-"]')
+          );
+          const title =
+            titles.find((el) => norm(el.textContent).indexOf("选择封面") !== -1) ||
+            titles[0];
+          if (!title || typeof title.click !== "function") return false;
+          title.click();
+          return true;
+        }, DY_HORIZONTAL_COVER_SELECTORS, slotAttr, slotToken);
+      } catch (_) {
+        retried = false;
+      }
+      if (retried) {
+        try {
+          await page.waitForSelector(modalSel, {
+            visible: true,
+            timeout: 10000,
+          });
+          modalOpened = true;
+        } catch (_) {
+          modalOpened = false;
+        }
+      }
+      if (!modalOpened) {
+        throw (
+          firstWaitErr ||
+          new Error(`Waiting for selector ${modalSel} failed: timeout 15000ms exceeded`)
+        );
+      }
+    }
     await page.waitForTimeout(1200);
 
     // 3. 切到「上传封面」面板（若弹窗内尚未直接露出拖拽上传区）
@@ -745,6 +1026,8 @@ export async function uploadDyHorizontalCover(
       .evaluate((attr, token) => {
         const el = document.querySelector(`[${attr}="${token}"]`);
         if (el) el.removeAttribute(attr);
+        const btn = document.querySelector(`[${attr}-btn="${token}"]`);
+        if (btn) btn.removeAttribute(`${attr}-btn`);
       }, slotAttr, slotToken)
       .catch(() => {});
   }

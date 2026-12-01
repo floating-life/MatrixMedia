@@ -35,6 +35,8 @@
     "test:telemetry-preference-ipc": "node scripts/test-telemetry-preference-ipc.js",
     "test:main-process-log-file": "node scripts/test-main-process-log-file.js",
     "test:cover-compat": "node scripts/test-cover-compat.js",
+    "test:dy-horizontal-cover": "node scripts/test-dy-horizontal-cover.js",
+    "test:bjh-cover-ready": "node scripts/test-bjh-cover-ready.js",
     "test:account-partition": "node scripts/test-account-partition.js",
     "test:account-identity": "node scripts/test-account-identity.js",
     "test:account-group-migration": "node scripts/test-account-group-migration.js",
