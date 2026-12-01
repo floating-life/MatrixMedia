@@ -104,7 +104,9 @@ const {
   getToutiaoCoverMode,
   getToutiaoCoverTriggerSelector,
   getToutiaoPosterDialogSelector,
-  isToutiaoProgressComplete,
+  isToutiaoUploadReady,
+  createToutiaoUploadStillProcessingError,
+  truncateToutiaoUploadCardHtml,
   shouldClickToutiaoCoverClip,
   shouldRetryToutiaoProgressMissing,
   shouldSaveToutiaoDraft,
@@ -122,7 +124,7 @@ function getErrorMessage(error) {
 }
 
 // 检测当前发布页是横屏视频：以「存草稿」按钮是否存在为准（竖屏无该按钮）。
-// 注意：该按钮通常在视频处理完成后才出现，调用时机要放在 progress 100% 之后。
+// 注意：该按钮通常在视频处理完成后才出现，调用时机要放在上传状态离开「上传中」之后。
 async function detectToutiaoHorizontal(page) {
   try {
     await page.waitForSelector(HORIZONTAL_DRAFT_SELECTOR, {
@@ -570,33 +572,89 @@ async function setToutiaoCover(page, hasTagSelector, setPublishStage) {
   console.log("[tt] 封面设置流程结束");
 }
 
+async function readToutiaoUploadCards(page) {
+  return page
+    .evaluate(() => {
+      // 待真机校准：上传状态行没有稳定选择器。
+      // 状态文本取 .progress-bar-inner 所在上传卡片容器的 innerText。
+      // 卡片 = 进度条向上最近的、文案含「上传 / 处理 / 转码」且不超过 1500 字的容器；
+      // 找不到时用向上第 3 层，避免把整页正文当成状态。
+      function findUploadCard(bar) {
+        var keyword = /上传|处理|转码/;
+        var node = bar && bar.parentElement;
+        var depth = 0;
+        while (
+          node &&
+          node !== document.body &&
+          node !== document.documentElement &&
+          depth < 6
+        ) {
+          var text = String(node.innerText || node.textContent || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (keyword.test(text) && text.length <= 1500) return node;
+          node = node.parentElement;
+          depth += 1;
+        }
+        var up = bar && bar.parentElement;
+        var near = up || bar;
+        var steps = 0;
+        while (
+          up &&
+          up !== document.body &&
+          up !== document.documentElement &&
+          steps < 3
+        ) {
+          near = up;
+          up = up.parentElement;
+          steps += 1;
+        }
+        return near || bar;
+      }
+
+      return [...document.querySelectorAll(".progress-bar-inner")].map((bar) => {
+        var card = findUploadCard(bar);
+        var html = card ? String(card.outerHTML || "") : "";
+        return {
+          style: bar.getAttribute("style") || "",
+          width: (bar.style && bar.style.width) || "",
+          ariaValueNow: bar.getAttribute("aria-valuenow") || "",
+          textContent: bar.textContent || "",
+          statusText: card ? String(card.innerText || card.textContent || "") : "",
+          cardOuterHTML: html.slice(0, 1500),
+        };
+      });
+    })
+    .catch(() => []);
+}
+
 async function waitForToutiaoUploadProgressComplete(page) {
   const deadline = Date.now() + WAIT_UPLOAD_PROCESSING_MS;
   let lastLogValue = "";
   let lastLogAt = 0;
   let missingProgressCount = 0;
+  let lastCardHtmls = [];
   while (Date.now() < deadline) {
-    const progresses = await page
-      .evaluate(() =>
-        [...document.querySelectorAll(".progress-bar-inner")].map((bar) => ({
-          style: bar.getAttribute("style") || "",
-          width: (bar.style && bar.style.width) || "",
-          ariaValueNow: bar.getAttribute("aria-valuenow") || "",
-          textContent: bar.textContent || "",
-        }))
-      )
-      .catch(() => []);
+    const progresses = await readToutiaoUploadCards(page);
+    const cardHtmls = progresses
+      .map((progress) => truncateToutiaoUploadCardHtml(progress.cardOuterHTML || ""))
+      .filter(Boolean);
+    if (cardHtmls.length) lastCardHtmls = cardHtmls;
 
     const logValue =
       progresses
-        .map(
-          (progress, index) =>
-            `#${index + 1} width=${progress.width || "-"} style=${
-              progress.style || "-"
-            } aria=${progress.ariaValueNow || "-"} text=${
-              String(progress.textContent || "").trim() || "-"
-            }`
-        )
+        .map((progress, index) => {
+          const status = String(progress.statusText || "")
+            .replace(/\s+/g, " ")
+            .trim();
+          const statusPreview =
+            status.length > 160 ? `${status.slice(0, 160)}…` : status || "-";
+          return `#${index + 1} width=${progress.width || "-"} style=${
+            progress.style || "-"
+          } aria=${progress.ariaValueNow || "-"} text=${
+            String(progress.textContent || "").trim() || "-"
+          } status=${statusPreview}`;
+        })
         .join(" | ") || "未找到 .progress-bar-inner";
 
     if (progresses.length === 0) {
@@ -625,16 +683,20 @@ async function waitForToutiaoUploadProgressComplete(page) {
       throw err;
     }
 
-    if (progresses.some((progress) => isToutiaoProgressComplete(progress))) {
+    if (progresses.some((progress) => isToutiaoUploadReady(progress))) {
       return;
     }
 
     await page.waitForTimeout(1000);
   }
 
-  const err = new Error("等待头条上传进度到 100% 超时");
-  err.name = "TimeoutError";
-  throw err;
+  const cardsToPrint = lastCardHtmls.length ? lastCardHtmls : [""];
+  for (const html of cardsToPrint) {
+    console.warn(
+      `[tt] 头条视频仍在处理，未点击发布。上传卡片 outerHTML=${truncateToutiaoUploadCardHtml(html)}`
+    );
+  }
+  throw createToutiaoUploadStillProcessingError();
 }
 
 async function openToutiaoCoverDialog(page) {
@@ -738,7 +800,7 @@ export default async function (page, data, window, event) {
   // 设置封面
   try {
     publishStage = "等待上传进度完成";
-    console.log("等待上传进度到 100%");
+    console.log("等待头条上传完成（进度 100% 且不再显示上传中/处理中/转码中）");
     await waitForToutiaoUploadProgressComplete(page);
 
     // 上传完成后再检测横屏（新版只有横屏才会出现「存草稿」按钮）；

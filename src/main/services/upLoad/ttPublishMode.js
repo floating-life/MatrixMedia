@@ -47,6 +47,73 @@ function isToutiaoProgressComplete(progress = {}) {
   );
 }
 
+/** 字节传完后服务端仍可能显示这些文案；出现任一则不能点发布。 */
+const TOUTIAO_UPLOAD_BUSY_MARKERS = ["上传中", "处理中", "转码中"];
+
+/** 出现这些完成文案即视为上传已结束（不要求进度条另报 100%）。 */
+const TOUTIAO_UPLOAD_DONE_MARKERS = [
+  "上传成功",
+  "上传完成",
+  "处理完成",
+  "转码完成",
+  "上传完毕",
+];
+
+const TOUTIAO_UPLOAD_STILL_PROCESSING_MESSAGE =
+  "头条视频仍在处理（上传中），未点击发布，可安全重发";
+
+const TOUTIAO_UPLOAD_CARD_HTML_LIMIT = 1500;
+
+function normalizeToutiaoStatusText(value) {
+  return String(value == null ? "" : value).replace(/\s+/g, "");
+}
+
+function toutiaoStatusHasMarker(text, markers) {
+  const normalized = normalizeToutiaoStatusText(text);
+  if (!normalized) return false;
+  return markers.some(marker => normalized.includes(marker));
+}
+
+/**
+ * 头条上传是否可以离开进度等待、继续封面和发布。
+ * 进度条到 100% 还不够：状态区仍含「上传中 / 处理中 / 转码中」时点发布会被页面忽略。
+ * 没有状态文案时，仅进度 100% 即完成，兼容只渲染进度条的旧版页面。
+ *
+ * @param {object} [snapshot]
+ * @param {string} [snapshot.statusText] 上传卡片 innerText
+ * @param {object} [snapshot.progress] 进度条度量；省略时读取 snapshot 自身的 width/style 等字段
+ */
+function isToutiaoUploadReady(snapshot) {
+  const record = snapshot && typeof snapshot === "object" ? snapshot : {};
+  const statusText = record.statusText;
+  // 仍在转圈/处理时一律未完成，即使进度已经是 100%。
+  if (toutiaoStatusHasMarker(statusText, TOUTIAO_UPLOAD_BUSY_MARKERS)) {
+    return false;
+  }
+  if (toutiaoStatusHasMarker(statusText, TOUTIAO_UPLOAD_DONE_MARKERS)) {
+    return true;
+  }
+  const progress =
+    record.progress && typeof record.progress === "object" ? record.progress : record;
+  return isToutiaoProgressComplete(progress);
+}
+
+/**
+ * 上传等待超时。此时还没点发布，故意不打 noRetry，外层可以按现有规则重试。
+ * 点过发布之后的判定与重试不走这条错误。
+ */
+function createToutiaoUploadStillProcessingError() {
+  const err = new Error(TOUTIAO_UPLOAD_STILL_PROCESSING_MESSAGE);
+  err.name = "TimeoutError";
+  return err;
+}
+
+function truncateToutiaoUploadCardHtml(html, limit = TOUTIAO_UPLOAD_CARD_HTML_LIMIT) {
+  const text = String(html == null ? "" : html);
+  const max = Number(limit) > 0 ? Number(limit) : TOUTIAO_UPLOAD_CARD_HTML_LIMIT;
+  return text.slice(0, max);
+}
+
 function shouldRetryToutiaoProgressMissing({ missingCount, maxMissingCount = 10 }) {
   return Number(missingCount) >= maxMissingCount;
 }
@@ -56,7 +123,11 @@ module.exports = {
   getToutiaoCoverMode,
   getToutiaoCoverTriggerSelector,
   getToutiaoPosterDialogSelector,
+  createToutiaoUploadStillProcessingError,
   isToutiaoProgressComplete,
+  isToutiaoUploadReady,
+  truncateToutiaoUploadCardHtml,
+  TOUTIAO_UPLOAD_STILL_PROCESSING_MESSAGE,
   shouldRetryToutiaoProgressMissing,
   shouldClickToutiaoCoverClip,
   shouldSaveToutiaoDraft,

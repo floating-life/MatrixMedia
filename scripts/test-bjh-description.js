@@ -700,6 +700,33 @@ function createFakeBjhEnv({
   };
 
   const execCommands = [];
+  // R38 封面闸门会读 #cover-tabs-container。空容器会空等 90s，这里补一张有效横版封面。
+  const coverImg = {
+    tagName: "IMG",
+    src: "https://pic.baidu.com/bjh-horizontal-cover.jpg",
+    getAttribute(name) {
+      if (name === "src") return "https://pic.baidu.com/bjh-horizontal-cover.jpg";
+      return null;
+    },
+    getBoundingClientRect() {
+      return { x: 0, y: 0, left: 0, top: 0, width: 160, height: 90 };
+    },
+    style: { backgroundImage: "" },
+  };
+  const coverContainer = {
+    id: "cover-tabs-container",
+    querySelector(sel) {
+      if (sel === ".cheetah-progress-inner") return null;
+      if (sel === "img") return coverImg;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === "img") return [coverImg];
+      if (sel === ".cheetah-progress-inner") return [];
+      if (sel === "*") return [coverImg];
+      return [];
+    },
+  };
   const doc = {
     activeElement: null,
     body: { textContent: "", innerText: "" },
@@ -756,7 +783,7 @@ function createFakeBjhEnv({
         return clickedOnce && afterClickToast ? toastEl : null;
       }
       if (sel === "#cover-tabs-container") {
-        return { querySelector: () => null };
+        return coverContainer;
       }
       return null;
     },

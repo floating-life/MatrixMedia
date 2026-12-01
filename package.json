@@ -37,6 +37,7 @@
     "test:cover-compat": "node scripts/test-cover-compat.js",
     "test:dy-horizontal-cover": "node scripts/test-dy-horizontal-cover.js",
     "test:bjh-cover-ready": "node scripts/test-bjh-cover-ready.js",
+    "test:tt-publish-mode": "node scripts/test-tt-publish-mode.js",
     "test:account-partition": "node scripts/test-account-partition.js",
     "test:account-identity": "node scripts/test-account-identity.js",
     "test:account-group-migration": "node scripts/test-account-group-migration.js",
