@@ -447,6 +447,9 @@ async function runSingleFilePublishInner(
       ...extrasPatch,
       coverPath,
       coverPathH,
+      ...(v.platform === "哔哩哔哩" && v.blblCategory
+        ? { blblCategory: v.blblCategory }
+        : {}),
       noDownload: v.noDownload === true,
       ...(platformRulesApplied ? { platformRulesApplied } : {}),
       ...(descOverrideApplied ? { descOverrideApplied: true } : {}),

@@ -684,6 +684,13 @@ async function runBatchDirPublish(v, cfg) {
     if (coverPathH) {
       rowPublishOptions.coverPathH = coverPathH;
     }
+    // xlsx「B站分区」优先于 CLI --blbl-category（后者已在 v.publishOptions 里）
+    if (v.platform === "哔哩哔哩") {
+      const rowBlblCategory = String(row.blblCategory || "").trim();
+      if (rowBlblCategory) {
+        rowPublishOptions.blblCategory = rowBlblCategory;
+      }
+    }
     const rowCollectionInput =
       (row.collection && String(row.collection).trim()) ||
       (v.collection && String(v.collection).trim()) ||
@@ -1108,6 +1115,9 @@ async function runBatchDirPublish(v, cfg) {
         ...rowExtrasPatch,
         coverPath,
         coverPathH,
+        ...(rowPublishOptions.blblCategory
+          ? { blblCategory: rowPublishOptions.blblCategory }
+          : {}),
         ...(rowPlatformRulesApplied
           ? { platformRulesApplied: rowPlatformRulesApplied }
           : {}),

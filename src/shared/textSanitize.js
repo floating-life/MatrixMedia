@@ -294,7 +294,7 @@ function parseExcelOptionalBoolean(raw) {
  * 分平台覆盖（titleByPlatform / descByPlatform）/ aiChapters / originalStatement 的清洗结果完全一致。
  *
  * @param {Array<Record<string, unknown>>} rows xlsx.utils.sheet_to_json 产出的原始行
- * @returns {Array<{fileName: string, title: string, description: string, shortTitle: string, tags: string, coverPath: string, coverPathH: string, creativeStatement: string, collection: string, aiChapters: boolean|null, originalStatement: boolean|null, titleByPlatform: Record<string, string>, descByPlatform: Record<string, string>}>}
+ * @returns {Array<{fileName: string, title: string, description: string, shortTitle: string, tags: string, coverPath: string, coverPathH: string, creativeStatement: string, collection: string, blblCategory: string, aiChapters: boolean|null, originalStatement: boolean|null, titleByPlatform: Record<string, string>, descByPlatform: Record<string, string>}>}
  */
 function normalizeBatchXlsxRows(rows) {
   if (!Array.isArray(rows)) return [];
@@ -437,6 +437,16 @@ function normalizeBatchXlsxRows(rows) {
             : map["collection"] != null
             ? map["collection"]
             : ""
+        ),
+        blblCategory: cleanExcelMetaCell(
+          pickFirstCell([
+            "b站分区",
+            "哔哩哔哩分区",
+            "blbl分区",
+            "blblcategory",
+            "blbl_category",
+            "blbl-category",
+          ]) || ""
         ),
         aiChapters: parseExcelOptionalBoolean(aiChaptersRaw),
         originalStatement: parseExcelOptionalBoolean(originalStatementRaw),
@@ -617,6 +627,7 @@ const CLI_VALUE_FLAGS = new Set([
   "--cover-h",
   "--coverH",
   "--cover-path-h",
+  "--blbl-category",
   "--title-by-platform",
   "--titleByPlatform",
   "--desc-by-platform",

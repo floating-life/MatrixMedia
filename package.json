@@ -35,6 +35,7 @@
     "test:telemetry-preference-ipc": "node scripts/test-telemetry-preference-ipc.js",
     "test:main-process-log-file": "node scripts/test-main-process-log-file.js",
     "test:cover-compat": "node scripts/test-cover-compat.js",
+    "test:blbl-publish": "node scripts/test-blbl-publish.js",
     "test:dy-horizontal-cover": "node scripts/test-dy-horizontal-cover.js",
     "test:bjh-cover-ready": "node scripts/test-bjh-cover-ready.js",
     "test:tt-publish-mode": "node scripts/test-tt-publish-mode.js",

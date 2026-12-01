@@ -4436,6 +4436,9 @@ export default {
             String(p.pt || "").includes("抖音") &&
             Boolean(this.form && this.form.dySyncToutiao === true);
           const dirCoverPathH = String(fileRow.coverHResolved || "").trim();
+          const dirBlblCategory = String(p.pt || "").includes("哔哩哔哩")
+            ? String((fileRow && fileRow.blblCategory) || "").trim()
+            : "";
           const dirExtrasPatch = this.resolvePlatformExtrasForNode(p, {
             aiChapters: fileRow.aiChapters,
             originalStatement: fileRow.originalStatement,
@@ -4444,6 +4447,7 @@ export default {
             ...(dirCollection ? { collection: dirCollection } : {}),
             ...(dirDySyncToutiao ? { dySyncToutiao: true } : {}),
             ...(dirCoverPathH ? { coverPathH: dirCoverPathH } : {}),
+            ...(dirBlblCategory ? { blblCategory: dirBlblCategory } : {}),
             ...dirExtrasPatch,
           };
           const effectiveMode = resolveEffectivePublishMode(isDraftMode, p);
@@ -4723,6 +4727,7 @@ export default {
               ...dirExtrasPatch,
               coverPath: fileRow.coverResolved || "",
               ...(dirCoverPathH ? { coverPathH: dirCoverPathH } : {}),
+              ...(dirBlblCategory ? { blblCategory: dirBlblCategory } : {}),
               ...(dirAppliedSnapshot
                 ? { platformRulesApplied: dirAppliedSnapshot }
                 : {}),

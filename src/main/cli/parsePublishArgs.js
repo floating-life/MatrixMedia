@@ -149,6 +149,7 @@ export const KNOWN_PUBLISH_VALUE_FLAGS = new Set([
   "--desc-by-platform", "--descByPlatform",
   "--name", "--book-name", "--bt2", "--tags", "--bq", "--publish-at",
   "--dir", "--config", "--xlsx", "--cover", "--cover-h", "--coverH", "--cover-path-h",
+  "--blbl-category",
   "--creative-statement", "--cs",
   "--collection", "--sph-link-type", "--sph-link-value",
   "--sph-product-id", "--sph-drama-id", "--sph-series-id",
@@ -196,6 +197,7 @@ export function parsePublishArgs(subArgv) {
     config: null,
     cover: null,
     coverPathH: null,
+    blblCategory: null,
     creativeStatement: null,
     aiChapters: null,
     originalStatement: null,
@@ -225,6 +227,7 @@ export function parsePublishArgs(subArgv) {
     "--ks-link-type": "链接类型",
     "--ks-link-value": "货架商品完整名称",
     "--collection": "合集名称",
+    "--blbl-category": "分区名称",
   };
   // 正文类取值参数（-t/--title、--description/--desc、--short-title、--tags/--bq、--bt2、--name/--book-name）：
   // 按字面取下一个 token，仅当缺值或下一个 token 恰好是已知无值开关时报错。
@@ -342,6 +345,11 @@ export function parsePublishArgs(subArgv) {
       const v = consumeStrictOptionValue(a, i);
       if (!v.ok) return v;
       out.coverPathH = v.value;
+      i += 1;
+    } else if (a === "--blbl-category") {
+      const v = consumeStrictOptionValue(a, i);
+      if (!v.ok) return v;
+      out.blblCategory = v.value;
       i += 1;
     } else if (a === "--title-by-platform" || a === "--titleByPlatform") {
       const v = consumeTextValue(a, i);
@@ -775,6 +783,17 @@ export function parsePublishArgs(subArgv) {
     out.originalStatement = null;
   }
 
+  // 哔哩哔哩分区：只在 B 站写入 publishOptions，避免污染其他平台的 publishOptions 深比较。
+  // 未传时保持 null，上传层默认「人工智能」。
+  const blblCategoryText = sanitizeTitle(out.blblCategory || "");
+  out.blblCategory = blblCategoryText || null;
+  if (out.platform === "哔哩哔哩" && out.blblCategory) {
+    out.publishOptions = {
+      ...(out.publishOptions || {}),
+      blblCategory: out.blblCategory,
+    };
+  }
+
   return { ok: true, value: out };
 }
 
@@ -839,6 +858,7 @@ export function publishBodyToArgv(body) {
   );
   pushPair(["cover", "coverPath", "cover-path"], "--cover");
   pushPair(["coverPathH", "coverH", "cover-h", "cover-path-h"], "--cover-h");
+  pushPair(["blblCategory", "blbl-category"], "--blbl-category");
   const rawTitleByPlatform =
     body.titleByPlatform !== undefined
       ? body.titleByPlatform
@@ -1204,6 +1224,8 @@ const SHARED_PUBLISH_BODY_KEYS = [
   "coverH",
   "cover-h",
   "cover-path-h",
+  "blblCategory",
+  "blbl-category",
   "collection",
   "collections",
   "show",
@@ -1767,7 +1789,7 @@ export function publishHelpText() {
   -p, --platform <id>   平台：dy|抖音、tt|头条、ks|快手、blbl|哔哩哔哩、bjh|百家号、sph|视频号、xhs|小红书、fqsp|番茄视频
   -f, --file <path>     本地视频文件路径，或 http(s) 远程视频 URL（远程会先下载到临时目录，发布结束后自动删除）
       --dir <path>          [batch] video directory path; must be paired with --config
-      --config <path>       [batch] xlsx 声明文件（列：文件名/标题/简介/标签/视频号短标题/封面/横版封面/创作声明/合集/AI章节/原创声明，另支持可选分平台列「<平台中文名>标题」「<平台中文名>简介」如 抖音标题、百家号标题、快手简介；AI章节 与 原创声明 填 是/否，留空按发布设置默认开启）
+      --config <path>       [batch] xlsx 声明文件（列：文件名/标题/简介/标签/视频号短标题/封面/横版封面/创作声明/合集/AI章节/原创声明/B站分区，另支持可选分平台列「<平台中文名>标题」「<平台中文名>简介」如 抖音标题、百家号标题、快手简介；AI章节 与 原创声明 填 是/否，留空按发布设置默认开启；B站分区留空时哔哩哔哩用「人工智能」）
       --cs, --creative-statement <val>  creative statement value for single-file mode.
                             Valid values: none | ai_generated | fiction | marketing | personal_opinion | repost | self_made_no_repost
                             (self_made_no_repost is blbl-only). Default: configured setting (default ai_generated; unsupported platforms fall back to none).
@@ -1780,7 +1802,10 @@ export function publishHelpText() {
                             单文件模式传绝对路径；--dir 批量模式下全局覆盖 xlsx「封面」列，
                             未传时用 xlsx 每行的封面列（相对路径相对视频目录解析）
       --cover-h <path>  自定义横版封面图片路径（4:3，仅抖音/视频号生效；自动归一为 1440×1080 JPEG，
-                            居中裁切不拉伸；视频号仅收 jpg/png）。--dir 批量模式下全局覆盖 xlsx「横版封面」列
+                            居中裁切不拉伸；视频号仅收 jpg/png）。--dir 批量模式下全局覆盖 xlsx「横版封面」列。
+                            哔哩哔哩若给了 --cover-h 或 --cover，会合成 1920×1080（16:9，主体居中+模糊背景）再上传
+      --blbl-category <名称>  哔哩哔哩分区（按投稿页分区列表 title 精确匹配，如 人工智能、知识）。
+                            缺省为「人工智能」。其他平台忽略。--dir 批量时，行内 xlsx「B站分区」优先于本参数
       --title-by-platform <json> 分平台标题覆盖（JSON 对象，平台 key 如 '{"dy":"抖音标题","bjh":"百家号标题"}'；优先级高于 --title）
       --desc-by-platform <json>  分平台简介覆盖（JSON 对象，平台 key 如 '{"ks":"快手简介"}'；优先级高于 --description）
       --collection <name> 发布时选择的合集名称（抖音/快手/视频号生效，按去空白后完全匹配；留空不选，
@@ -1847,7 +1872,7 @@ export function publishHelpText() {
   matrixmedia cli publish -p sph --phone 13800138000 -f ./v.mp4 \\\\
     -t "短剧第一集" --draft --sph-series-id 天作剧场
   # 哔哩哔哩独立标签控件，空格分隔、是否带 # 都可：
-  matrixmedia cli publish -p blbl --phone 13800138000 -f ./v.mp4 -t "标题" --tags "游戏 解说 开黑"
+  matrixmedia cli publish -p blbl --phone 13800138000 -f ./v.mp4 -t "标题" --tags "游戏 解说 开黑" --blbl-category 人工智能
   # 一次性定时发布：必须提供实际视频、标题、账号等完整发布参数
   matrixmedia cli publish -p dy --phone 13800138000 -f ./v.mp4 -t "标题" --publish-at "2026-05-05 20:30:00"
   # 指定合集发布（抖音/快手/视频号生效）：
