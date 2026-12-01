@@ -30,7 +30,14 @@ export const BLBL_DEFAULT_CATEGORY = "人工智能";
 export const BLBL_TITLE_EXTRA_RETRIES = 2;
 export const BLBL_TITLE_RETRY_DELAY_MS = 1500;
 
-/** 封面弹窗里等裁剪画布/预览变化，以及完成后等主页面封面槽更新。 */
+/** 封面弹窗打开后，等空画布或截帧画布落定。 */
+export const BLBL_COVER_DIALOG_SETTLE_MS = 1500;
+/** 文件送进 4:3 画布后，固定等它吃进图片。不靠画布 toDataURL。 */
+export const BLBL_COVER_UPLOAD_SETTLE_MS = 4000;
+/** 「确认同步」层最长轮询。没有这层就直接等弹窗关闭。 */
+export const BLBL_COVER_SYNC_TIMEOUT_MS = 10000;
+export const BLBL_COVER_SYNC_INTERVAL_MS = 500;
+/** 点完「完成」后，等主封面 backgroundImage 换成新的 url。 */
 export const BLBL_COVER_CANVAS_TIMEOUT_MS = 15000;
 export const BLBL_COVER_CANVAS_INTERVAL_MS = 1500;
 
@@ -44,11 +51,20 @@ export const BLBL_COVER_CANVAS_INTERVAL_MS = 1500;
  *   「人工智能」「知识」等直接在列表里。上传后约 1 秒会自动选一个分区。
  * 标题：`.input-instance input[placeholder="请输入稿件标题"]`。
  *   上传/解析期间页面会把标题框改写成文件名（不带扩展名），所以必须等上传完成后再写。
- * 封面弹窗 `.cover-editor.bcc-dialog__wrap`：
- *   上传入口 `.cover-editor .cover-editor-panel-select .bcc-upload.cover-upload input[type="file"][accept="image/png, image/jpeg"]`
- *   完成 `.cover-editor-content-right-bottom .button.submit`（文字「完成」）
- *   取消同容器 `.button`（文字「取消」）
- *   设置完成后主页面 `.cover-main` 内 `.cover-img` 出现、`.cover-empty` 消失。
+ *
+ * 2026-12-01 真机校准第 2 轮（封面弹窗）：
+ * `.cover-editor.bcc-dialog__wrap` 里两块画布，外层 div 用 active / inactive 表示当前选中：
+ *   `.cover-editor-panel-canvas > div` 第 1 块「首页推荐封面（4:3）」画布 `#editor_4_3`（默认 active）
+ *   第 2 块「个人空间封面（16:9）」画布 `#editor_16_9`
+ * 视频截帧未生成时，两块是 `.cover-editor-panel-canvas-empty.ratio_4_3 / .ratio_16_9`，
+ * 各自带 input[type=file]。生成后变成画布，只剩 `.cover-upload input[type=file]`，
+ * 上传进当前 active 的画布（实测进 4:3）。
+ * 切到 4:3：对 `#editor_4_3` 依次 dispatch mousedown / mouseup / click（bubbles）。
+ * element.click() 和 CDP 鼠标点击切不过去。
+ * 主封面不是 img：`.cover-main .cover-img` 的 style.backgroundImage。
+ * 未设置时只有 `.cover-empty` 和一个 data:image 加号图标。
+ * 点「完成」后可能出现 `.sync-confirm-content`，同一 `.bcc-dialog` 里点「确认同步」，
+ * 封面弹窗还在就再点一次「完成」。16:9 由这次同步把 4:3 上下裁出来。
  */
 export const BLBL_SELECTORS = Object.freeze({
   videoFileInput: '.bcc-upload input[type="file"]',
@@ -68,9 +84,12 @@ export const BLBL_SELECTORS = Object.freeze({
   coverMain: ".cover-main",
   coverImg: ".cover-main .cover-img",
   coverDialog: ".cover-editor.bcc-dialog__wrap",
-  coverFileInput:
-    '.cover-editor .cover-editor-panel-select .bcc-upload.cover-upload input[type="file"][accept="image/png, image/jpeg"]',
-  coverFileInputFallback: '.cover-editor input[type="file"]',
+  coverEmpty43Input:
+    '.cover-editor-panel-canvas-empty.ratio_4_3 input[type="file"]',
+  coverUploadInput: '.cover-editor .cover-upload input[type="file"]',
+  coverCanvas43: "#editor_4_3",
+  coverSync: ".sync-confirm-content",
+  coverSyncButton: "button.bcc-button--primary",
   coverSubmit: ".cover-editor-content-right-bottom .button.submit",
   coverActions: ".cover-editor-content-right-bottom",
   sliderHandle: ".vue-slider-dot-handle",
@@ -78,8 +97,14 @@ export const BLBL_SELECTORS = Object.freeze({
   submitDraft: ".submit-draft",
 });
 
-function buildBlblPageFn(source, callExpr) {
-  return new Function("arg", "var fn = (" + source + ");\n" + callExpr);
+function buildBlblPageFn(source, callExpr, deps) {
+  var prelude = "";
+  if (deps && deps.length) {
+    for (var i = 0; i < deps.length; i++) {
+      prelude += "var " + deps[i].name + " = (" + deps[i].toString() + ");\n";
+    }
+  }
+  return new Function("arg", prelude + "var fn = (" + source + ");\n" + callExpr);
 }
 
 export function blblCategoryFailureMessage(target, current) {
@@ -341,73 +366,10 @@ export function findBlblCoverEntry(root = document) {
 }
 
 /**
- * 封面槽已经有图时，在 .cover-main 上按文字找编辑入口。
- * 优先精确匹配「封面设置 / 更换封面 / 编辑封面 / 更换 / 编辑」。必须自包含。
+ * 主页面封面签名：`.cover-main .cover-img` 的 style.backgroundImage。
+ * B 站主封面是背景图，不是 img src。未设置时没有 .cover-img，返回空串。
+ * `none` 也视为空。必须自包含。
  */
-export function findBlblCoverEditEntry(root) {
-  var doc =
-    root && root.querySelector
-      ? root
-      : typeof document !== "undefined"
-      ? document
-      : null;
-  if (!doc || !doc.querySelector) return null;
-  var main = doc.querySelector(".cover-main");
-  if (!main || !main.querySelectorAll) return null;
-  var labels = ["封面设置", "更换封面", "编辑封面", "更换", "编辑"];
-  var nodes = main.querySelectorAll("button, a, span, div, p");
-  var n = nodes && typeof nodes.length === "number" ? nodes.length : 0;
-  function norm(el) {
-    return String((el && el.textContent) || "").replace(/\s+/g, "");
-  }
-  for (var a = 0; a < labels.length; a++) {
-    for (var b = 0; b < n; b++) {
-      if (norm(nodes[b]) === labels[a]) return nodes[b];
-    }
-  }
-  return null;
-}
-
-/**
- * 弹窗内裁剪画布或预览的签名。必须自包含。轮询时只认 canvas / img / 背景变化。
- */
-export function readBlblCoverDialogSignature(root) {
-  var doc =
-    root && root.querySelector
-      ? root
-      : typeof document !== "undefined"
-      ? document
-      : null;
-  if (!doc || !doc.querySelector) return "";
-  var dialog = doc.querySelector(".cover-editor.bcc-dialog__wrap");
-  if (!dialog) return "";
-  var sig = "dialog";
-  var canvas = dialog.querySelector("canvas");
-  if (canvas) {
-    var w = canvas.width || 0;
-    var h = canvas.height || 0;
-    sig += "|canvas:" + w + "x" + h;
-    try {
-      if (typeof canvas.toDataURL === "function" && w > 0 && h > 0) {
-        var url = canvas.toDataURL("image/png");
-        sig += "|data:" + String(url || "").length + ":" + String(url || "").slice(-24);
-      }
-    } catch (e) {
-      sig += "|data:err";
-    }
-  }
-  var imgs = dialog.querySelectorAll("img");
-  var imgN = imgs && typeof imgs.length === "number" ? imgs.length : 0;
-  for (var i = 0; i < imgN; i++) {
-    var img = imgs[i];
-    var src = img && img.getAttribute ? img.getAttribute("src") || "" : "";
-    var bg = img && img.style && img.style.backgroundImage ? img.style.backgroundImage : "";
-    sig += "|img" + i + ":" + src + "|bg:" + bg;
-  }
-  return sig;
-}
-
-/** 主页面封面槽签名（src + 背景）。必须自包含。 */
 export function readBlblMainCoverSignature(root) {
   var doc =
     root && root.querySelector
@@ -417,20 +379,12 @@ export function readBlblMainCoverSignature(root) {
       : null;
   if (!doc || !doc.querySelector) return "";
   var img = doc.querySelector(".cover-main .cover-img");
-  if (!img) return "";
-  var src = "";
-  if (img.getAttribute && img.getAttribute("src") != null) {
-    src = String(img.getAttribute("src") || "");
-  } else if (img.src) {
-    src = String(img.src || "");
-  }
-  var bg = img.style && img.style.backgroundImage ? String(img.style.backgroundImage) : "";
-  var parent = img.parentElement;
-  var pbg =
-    parent && parent.style && parent.style.backgroundImage
-      ? String(parent.style.backgroundImage)
-      : "";
-  return src + "|" + bg + "|" + pbg;
+  if (!img || !img.style) return "";
+  var bg = img.style.backgroundImage;
+  if (bg == null) return "";
+  var text = String(bg).trim();
+  if (!text || text === "none") return "";
+  return text;
 }
 
 /** 弹窗是否仍打开。position:fixed 的对话框不能用 offsetParent 判断。必须自包含。 */
@@ -529,64 +483,226 @@ async function handleBlblAutoCover(page) {
   }
 }
 
-async function openBlblCoverDialog(page) {
-  const deadline = Date.now() + WAIT_SELECTOR_APPEAR_MS;
-  while (Date.now() < deadline) {
-    const emptyHandle = await page
-      .evaluateHandle(findBlblCoverEntry)
-      .catch(() => null);
-    const emptyEl =
-      emptyHandle && emptyHandle.asElement ? emptyHandle.asElement() : null;
-    if (emptyEl) {
-      await emptyEl.click({ delay: 200 });
-      if (emptyEl.dispose) await emptyEl.dispose();
-      console.log("[blbl] 已点击封面设置入口 .cover-empty");
-      await page.waitForSelector(BLBL_SELECTORS.coverDialog, {
-        visible: true,
-        timeout: WAIT_SELECTOR_APPEAR_MS,
-      });
-      return;
-    }
-    if (emptyHandle && emptyHandle.dispose) await emptyHandle.dispose();
-
-    const editHandle = await page
-      .evaluateHandle(findBlblCoverEditEntry)
-      .catch(() => null);
-    const editEl =
-      editHandle && editHandle.asElement ? editHandle.asElement() : null;
-    if (editEl) {
-      const label = await page
-        .evaluate((el) => String((el && el.textContent) || "").trim(), editEl)
-        .catch(() => "");
-      console.log("[blbl] 封面槽已有图，点击编辑入口:", label || "(无文字)");
-      await editEl.click({ delay: 200 });
-      if (editEl.dispose) await editEl.dispose();
-      await page.waitForSelector(BLBL_SELECTORS.coverDialog, {
-        visible: true,
-        timeout: WAIT_SELECTOR_APPEAR_MS,
-      });
-      return;
-    }
-    if (editHandle && editHandle.dispose) await editHandle.dispose();
-    await page.waitForTimeout(1000);
-  }
-  throw new Error("未找到哔哩哔哩封面设置入口");
+/**
+ * 未设置封面时入口是 .cover-empty；已经有 .cover-img 时入口是它（里面是「封面设置」）。
+ * 只判断，不点击。必须自包含。
+ * @returns {"img"|"empty"|""}
+ */
+export function blblCoverOpenKind(root) {
+  var doc =
+    root && root.querySelector
+      ? root
+      : typeof document !== "undefined"
+      ? document
+      : null;
+  if (!doc || !doc.querySelector) return "";
+  if (doc.querySelector(".cover-main .cover-img")) return "img";
+  if (doc.querySelector(".cover-empty")) return "empty";
+  return "";
 }
 
-async function waitForBlblCoverCanvasChange(page, beforeSig) {
-  const readFn = buildBlblPageFn(
-    readBlblCoverDialogSignature.toString(),
+/**
+ * 4:3 画布不是 active 时，对 #editor_4_3 依次派发冒泡的 mousedown / mouseup / click。
+ * 页面不吃 element.click()，也不吃 CDP 鼠标点击。必须自包含。
+ * 「inactive」不能当成「active」。
+ * @returns {{ ok: boolean, switched: boolean, reason?: string }}
+ */
+export function ensureBlblCover43Active(root) {
+  function tokensOf(el) {
+    var raw = "";
+    if (!el) return [];
+    if (typeof el.className === "string") raw = el.className;
+    else if (el.className && typeof el.className.baseVal === "string") {
+      raw = el.className.baseVal;
+    } else if (el.getAttribute) {
+      var attr = el.getAttribute("class");
+      raw = attr == null ? "" : String(attr);
+    }
+    if (!raw) return [];
+    return String(raw).split(/\s+/);
+  }
+  function hasClass(el, name) {
+    var tokens = tokensOf(el);
+    for (var i = 0; i < tokens.length; i++) {
+      if (tokens[i] === name) return true;
+    }
+    return false;
+  }
+  var doc =
+    root && root.querySelector
+      ? root
+      : typeof document !== "undefined"
+      ? document
+      : null;
+  if (!doc || !doc.querySelector) return { ok: false, switched: false, reason: "no-doc" };
+  var canvas = doc.querySelector("#editor_4_3");
+  if (!canvas) return { ok: true, switched: false, reason: "no-canvas" };
+  var host = canvas.parentElement;
+  var found = null;
+  while (host) {
+    if (hasClass(host, "active") || hasClass(host, "inactive")) {
+      found = host;
+      break;
+    }
+    host = host.parentElement;
+  }
+  if (!found || (hasClass(found, "active") && !hasClass(found, "inactive"))) {
+    return { ok: true, switched: false };
+  }
+  if (typeof canvas.dispatchEvent !== "function") {
+    return { ok: false, switched: false, reason: "no-dispatch" };
+  }
+  canvas.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+  canvas.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  canvas.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+  return { ok: true, switched: true };
+}
+
+/** `.sync-confirm-content` 是否真的出现在画面上。必须自包含。 */
+export function isBlblSyncConfirmVisible(root) {
+  var doc =
+    root && root.querySelector
+      ? root
+      : typeof document !== "undefined"
+      ? document
+      : null;
+  if (!doc || !doc.querySelector) return false;
+  var node = doc.querySelector(".sync-confirm-content");
+  if (!node) return false;
+  try {
+    if (typeof getComputedStyle === "function") {
+      var st = getComputedStyle(node);
+      if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+    }
+  } catch (e) {
+    /* 样式读不到就看盒子 */
+  }
+  if (typeof node.getBoundingClientRect === "function") {
+    var rect = node.getBoundingClientRect();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+  }
+  return true;
+}
+
+/**
+ * 点同步层所在 `.bcc-dialog` 里文字为「确认同步」的主按钮。必须自包含。
+ * 不点弹窗外的同名按钮。
+ */
+export function clickBlblSyncConfirmInDocument(root) {
+  function hasClass(el, name) {
+    var raw = "";
+    if (!el) return false;
+    if (typeof el.className === "string") raw = el.className;
+    else if (el.getAttribute) {
+      var attr = el.getAttribute("class");
+      raw = attr == null ? "" : String(attr);
+    }
+    var tokens = String(raw || "").split(/\s+/);
+    for (var i = 0; i < tokens.length; i++) {
+      if (tokens[i] === name) return true;
+    }
+    return false;
+  }
+  var doc =
+    root && root.querySelector
+      ? root
+      : typeof document !== "undefined"
+      ? document
+      : null;
+  if (!doc || !doc.querySelector) return false;
+  var content = doc.querySelector(".sync-confirm-content");
+  if (!content) return false;
+  var dialog = content;
+  while (dialog && dialog !== doc) {
+    if (hasClass(dialog, "bcc-dialog")) break;
+    dialog = dialog.parentElement;
+  }
+  var scope =
+    dialog && dialog !== doc && dialog.querySelectorAll
+      ? dialog
+      : content.parentElement && content.parentElement.querySelectorAll
+      ? content.parentElement
+      : null;
+  if (!scope) return false;
+  var btns = scope.querySelectorAll("button.bcc-button--primary");
+  var n = btns && typeof btns.length === "number" ? btns.length : 0;
+  for (var i = 0; i < n; i++) {
+    var text = String((btns[i] && btns[i].textContent) || "").replace(/\s+/g, "");
+    if (text.indexOf("确认同步") !== -1) {
+      if (typeof btns[i].click === "function") btns[i].click();
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 轮询用：弹窗、同步层、主封面签名。依赖同文件里的三个读取函数。 */
+export function readBlblCoverApplyState(root) {
+  return {
+    dialogOpen: isBlblCoverDialogOpen(root),
+    syncVisible: isBlblSyncConfirmVisible(root),
+    signature: readBlblMainCoverSignature(root),
+  };
+}
+
+async function openBlblCoverDialog(page) {
+  const kindFn = buildBlblPageFn(
+    blblCoverOpenKind.toString(),
     "return fn(document);"
   );
-  const deadline = Date.now() + BLBL_COVER_CANVAS_TIMEOUT_MS;
-  let last = String(beforeSig || "");
-  while (Date.now() < deadline) {
-    await page.waitForTimeout(BLBL_COVER_CANVAS_INTERVAL_MS);
-    const sig = String((await page.evaluate(readFn)) || "");
-    last = sig;
-    if (sig && sig !== String(beforeSig || "")) return sig;
+  const pauseMs = 1000;
+  const rounds = Math.max(1, Math.round(WAIT_SELECTOR_APPEAR_MS / pauseMs));
+  let clicked = "";
+  for (let i = 0; i <= rounds; i++) {
+    const kind = String((await page.evaluate(kindFn)) || "");
+    if (kind === "img" || kind === "empty") {
+      // 打开弹窗用真实点击。切 4:3 画布才必须 dispatch，见 ensureBlblCover43Active。
+      await page.click(
+        kind === "img" ? BLBL_SELECTORS.coverImg : BLBL_SELECTORS.coverEmpty,
+        { delay: 200 }
+      );
+      clicked = kind;
+      break;
+    }
+    if (i < rounds) await page.waitForTimeout(pauseMs);
   }
-  throw new Error("裁剪画布或预览在 15s 内没有变化，最后签名=" + last);
+  if (!clicked) throw new Error("未找到哔哩哔哩封面设置入口");
+  console.log("[blbl] 已点击封面入口", clicked);
+  await page.waitForSelector(BLBL_SELECTORS.coverDialog, {
+    visible: true,
+    timeout: WAIT_SELECTOR_APPEAR_MS,
+  });
+  await page.waitForTimeout(BLBL_COVER_DIALOG_SETTLE_MS);
+}
+
+async function uploadBlblCoverFile(page, filePath) {
+  const emptyInput = await page.$(BLBL_SELECTORS.coverEmpty43Input);
+  if (emptyInput) {
+    if (typeof emptyInput.uploadFile !== "function") {
+      throw new Error("4:3 空画布上传框不可用");
+    }
+    console.log("[blbl] 截帧未生成，使用 4:3 空画布上传框");
+    await emptyInput.uploadFile(filePath);
+    return "empty43";
+  }
+  const ensured = await page.evaluate(
+    buildBlblPageFn(ensureBlblCover43Active.toString(), "return fn(document);")
+  );
+  if (ensured && ensured.ok === false) {
+    throw new Error(
+      "无法切换到 4:3 画布" + (ensured.reason ? "：" + ensured.reason : "")
+    );
+  }
+  console.log(
+    "[blbl] 4:3 画布",
+    ensured && ensured.switched ? "已切换" : "已是 active"
+  );
+  const input = await page.$(BLBL_SELECTORS.coverUploadInput);
+  if (!input || typeof input.uploadFile !== "function") {
+    throw new Error("未找到封面上传控件");
+  }
+  await input.uploadFile(filePath);
+  return "upload";
 }
 
 async function clickBlblCoverSubmit(page) {
@@ -607,29 +723,64 @@ async function clickBlblCoverSubmit(page) {
   });
 }
 
-async function waitForBlblCustomCoverApplied(page, beforeSig) {
-  const deadline = Date.now() + BLBL_COVER_CANVAS_TIMEOUT_MS;
-  const openFn = buildBlblPageFn(
-    isBlblCoverDialogOpen.toString(),
+async function confirmBlblCoverSync(page, setStage) {
+  setStage("确认同步");
+  const stateFn = buildBlblPageFn(
+    readBlblCoverApplyState.toString(),
+    "return fn(document);",
+    [isBlblCoverDialogOpen, isBlblSyncConfirmVisible, readBlblMainCoverSignature]
+  );
+  const clickSyncFn = buildBlblPageFn(
+    clickBlblSyncConfirmInDocument.toString(),
     "return fn(document);"
   );
-  const sigFn = buildBlblPageFn(
-    readBlblMainCoverSignature.toString(),
-    "return fn(document);"
+  const rounds = Math.round(
+    BLBL_COVER_SYNC_TIMEOUT_MS / BLBL_COVER_SYNC_INTERVAL_MS
+  );
+  for (let i = 0; i <= rounds; i++) {
+    const state = (await page.evaluate(stateFn)) || {};
+    if (state.syncVisible) {
+      const ok = await page.evaluate(clickSyncFn);
+      if (!ok) throw new Error("未找到确认同步按钮");
+      console.log("[blbl] 已点击确认同步");
+      const after = (await page.evaluate(stateFn)) || {};
+      if (after.dialogOpen) {
+        setStage("再次点击完成");
+        const again = await clickBlblCoverSubmit(page);
+        if (!again) throw new Error("同步后未找到封面完成按钮");
+        console.log("[blbl] 同步后再次点击完成");
+      }
+      return;
+    }
+    if (!state.dialogOpen) {
+      console.log("[blbl] 封面弹窗已关闭，无同步确认");
+      return;
+    }
+    if (i < rounds) await page.waitForTimeout(BLBL_COVER_SYNC_INTERVAL_MS);
+  }
+  console.log("[blbl] 10s 内未出现同步确认，转入封面生效校验");
+}
+
+function blblMainCoverChanged(signature, beforeSig) {
+  const sig = String(signature || "");
+  return sig.toLowerCase().indexOf("url(") !== -1 && sig !== String(beforeSig || "");
+}
+
+async function waitForBlblCustomCoverApplied(page, beforeSig) {
+  const stateFn = buildBlblPageFn(
+    readBlblCoverApplyState.toString(),
+    "return fn(document);",
+    [isBlblCoverDialogOpen, isBlblSyncConfirmVisible, readBlblMainCoverSignature]
+  );
+  const rounds = Math.round(
+    BLBL_COVER_CANVAS_TIMEOUT_MS / BLBL_COVER_CANVAS_INTERVAL_MS
   );
   let lastSig = "";
-  while (Date.now() < deadline) {
-    const dialogOpen = await page.evaluate(openFn);
-    const emptyGone = await page.evaluate(() => {
-      var main = document.querySelector(".cover-main");
-      if (!main) return false;
-      return !main.querySelector(".cover-empty") && !!main.querySelector(".cover-img");
-    });
-    lastSig = String((await page.evaluate(sigFn)) || "");
-    if (!dialogOpen && emptyGone && lastSig && lastSig !== String(beforeSig || "")) {
-      return lastSig;
-    }
-    await page.waitForTimeout(BLBL_COVER_CANVAS_INTERVAL_MS);
+  for (let i = 0; i <= rounds; i++) {
+    const state = (await page.evaluate(stateFn)) || {};
+    lastSig = String(state.signature || "");
+    if (!state.dialogOpen && blblMainCoverChanged(lastSig, beforeSig)) return lastSig;
+    if (i < rounds) await page.waitForTimeout(BLBL_COVER_CANVAS_INTERVAL_MS);
   }
   throw new Error(
     "封面弹窗未关闭或主封面未变化，当前签名=" + (lastSig || "(空)")
@@ -637,10 +788,64 @@ async function waitForBlblCustomCoverApplied(page, beforeSig) {
 }
 
 /**
- * 有 coverPathH / coverPath：生成 16:9 并上传。任一步失败抛确定性错误，不点发布。
- * 都没给：走原来的自动截帧，失败只打日志。
+ * 把一张已经准备好的 4:3 封面送进弹窗并确认主封面 backgroundImage 变了。
+ * 任一步失败抛「哔哩哔哩自定义封面设置失败（阶段=…）」，调用方不得点发布。
+ * @param {import("puppeteer-core").Page} page
+ * @param {string} coverFile 1440×1080 封面路径
  */
-async function handleBlblCover(page, data) {
+export async function applyBlblCustomCover(page, coverFile) {
+  let stage = "上传封面";
+  try {
+    const filePath = String(coverFile == null ? "" : coverFile).trim();
+    if (!filePath) throw new Error("4:3 封面路径为空");
+
+    stage = "记录封面签名";
+    const beforeSig = String(
+      (await page.evaluate(
+        buildBlblPageFn(
+          readBlblMainCoverSignature.toString(),
+          "return fn(document);"
+        )
+      )) || ""
+    );
+    console.log("[blbl] 设置前主封面签名", beforeSig || "(空)");
+
+    stage = "打开封面弹窗";
+    await openBlblCoverDialog(page);
+
+    stage = "上传封面";
+    await uploadBlblCoverFile(page, filePath);
+
+    stage = "等待画布更新";
+    await page.waitForTimeout(BLBL_COVER_UPLOAD_SETTLE_MS);
+
+    stage = "点击完成";
+    const submitted = await clickBlblCoverSubmit(page);
+    if (!submitted) throw new Error("未找到封面完成按钮");
+
+    await confirmBlblCoverSync(page, (next) => {
+      stage = next;
+    });
+
+    stage = "确认封面生效";
+    const sig = await waitForBlblCustomCoverApplied(page, beforeSig);
+    console.log("[blbl] 自定义封面已生效", sig);
+    return sig;
+  } catch (e) {
+    console.error("[blbl] 自定义封面失败", stage, (e && e.message) || e);
+    throw new Error(blblCoverFailureMessage(stage));
+  }
+}
+
+/**
+ * 有 coverPathH / coverPath：准备 1440×1080 的 4:3 图并上传。
+ * 任一步失败抛确定性错误，不点发布。都没给：走原来的自动截帧，失败只打日志。
+ *
+ * 不再调用 coverCompat.resolveBlbl16x9Cover。1920×1080 会被 4:3 画布裁掉左右两侧，
+ * 那个生成函数仍留在 coverCompat。16:9 个人空间封面由 B 站「确认同步」把 4:3
+ * 上下各裁约 12.5%。激活 16:9 画布再上传 16:9 图时画布不变，这里不做。
+ */
+export async function handleBlblCover(page, data) {
   const coverPath = String(
     (data && data.data && data.data.coverPath) || ""
   ).trim();
@@ -654,65 +859,27 @@ async function handleBlblCover(page, data) {
     return;
   }
 
-  let stage = "生成16:9";
+  // 有 coverPathH 用归一后的 1440×1080；只有竖封面时用竖图自动生成的 4:3。
+  let stage = "生成4:3";
   try {
-    const gen =
-      typeof coverCompat.resolveBlbl16x9Cover === "function"
-        ? await coverCompat.resolveBlbl16x9Cover({ coverPath, coverPathH })
-        : { ok: false, reason: "resolveBlbl16x9Cover 不存在" };
-    if (!gen || !gen.ok || !gen.coverPath) {
-      throw new Error((gen && gen.reason) || "生成 16:9 封面失败");
+    const dual =
+      typeof coverCompat.resolveDualCoversForUpload === "function"
+        ? await coverCompat.resolveDualCoversForUpload({ coverPath, coverPathH })
+        : null;
+    const uploadPath = String((dual && dual.horizontalPath) || "").trim();
+    if (!uploadPath) {
+      throw new Error((dual && dual.horizontalGenWarning) || "生成 4:3 封面失败");
     }
     console.log(
-      "[blbl] 使用自定义封面",
-      gen.sourceKind || "",
-      gen.coverPath
+      "[blbl] 使用 4:3 自定义封面",
+      dual && dual.horizontalAutoGenerated ? "竖图自动生成" : "coverPathH",
+      uploadPath
     );
-
-    stage = "打开封面弹窗";
-    await openBlblCoverDialog(page);
-
-    stage = "上传封面";
-    const beforeDialogSig = await page.evaluate(
-      buildBlblPageFn(
-        readBlblCoverDialogSignature.toString(),
-        "return fn(document);"
-      )
-    );
-    let fileInput = await page.$(BLBL_SELECTORS.coverFileInput);
-    if (!fileInput) {
-      console.warn(
-        "[blbl] 精确封面 file input 未命中，回退 .cover-editor input[type=file]"
-      );
-      fileInput = await page.$(BLBL_SELECTORS.coverFileInputFallback);
-    }
-    if (!fileInput || typeof fileInput.uploadFile !== "function") {
-      throw new Error("未找到封面上传控件");
-    }
-    await fileInput.uploadFile(gen.coverPath);
-
-    stage = "等待裁剪更新";
-    await waitForBlblCoverCanvasChange(page, beforeDialogSig);
-
-    stage = "点击完成";
-    const beforeMainSig = await page.evaluate(
-      buildBlblPageFn(
-        readBlblMainCoverSignature.toString(),
-        "return fn(document);"
-      )
-    );
-    const submitted = await clickBlblCoverSubmit(page);
-    if (!submitted) throw new Error("未找到封面完成按钮");
-
-    stage = "确认封面生效";
-    await waitForBlblCustomCoverApplied(page, beforeMainSig);
-    console.log("[blbl] 自定义封面已生效");
+    await applyBlblCustomCover(page, uploadPath);
   } catch (e) {
-    console.error(
-      "[blbl] 自定义封面失败",
-      stage,
-      (e && e.message) || e
-    );
+    const msg = String((e && e.message) || e);
+    if (msg.indexOf("哔哩哔哩自定义封面设置失败（") === 0) throw e;
+    console.error("[blbl] 自定义封面失败", stage, msg);
     throw new Error(blblCoverFailureMessage(stage));
   }
 }

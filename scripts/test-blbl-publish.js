@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * 哔哩哔哩发布前分区 / 标题终检 / 16:9 布局。
+ * 哔哩哔哩发布前分区 / 标题终检 / 自定义封面（4:3 弹窗）/ 16:9 布局。
  * 手写最小 DOM 桩，不启动浏览器。
  */
 
@@ -42,6 +42,8 @@ class MiniEl {
     this._text = "";
     this._value = "";
     this.rect = { x: 0, y: 0, left: 0, top: 0, width: 120, height: 24 };
+    this.style = { backgroundImage: "" };
+    this.dispatched = [];
     this.onClick = null;
   }
   append(child) {
@@ -78,10 +80,18 @@ class MiniEl {
   click() {
     if (typeof this.onClick === "function") this.onClick();
   }
+  dispatchEvent(ev) {
+    this.dispatched.push(ev);
+  }
   matchesSingle(simple) {
     const raw = String(simple || "").trim();
     if (!raw) return false;
     let rest = raw;
+    const idM = rest.match(/#([\w-]+)/);
+    if (idM) {
+      if (this.getAttribute("id") !== idM[1]) return false;
+      rest = rest.replace(/#[\w-]+/, "");
+    }
     const tagM = rest.match(/^([a-zA-Z][\w-]*)/);
     if (tagM) {
       if (this.tagName.toLowerCase() !== tagM[1].toLowerCase()) return false;
@@ -171,6 +181,8 @@ function el(tag, props) {
   if (props && props.placeholder) node.attrs.placeholder = props.placeholder;
   if (props && props.title) node.attrs.title = props.title;
   if (props && props.text) node._text = props.text;
+  if (props && props.id) node.attrs.id = props.id;
+  if (props && props.type) node.attrs.type = props.type;
   return node;
 }
 
@@ -247,6 +259,222 @@ function createPage(options) {
         if (opts.rewriteTitleTo != null) titleInput.value = opts.rewriteTitleTo;
       },
     },
+  };
+  return page;
+}
+
+function installMouseEvent() {
+  if (typeof global.MouseEvent === "function") return;
+  global.MouseEvent = class MouseEvent {
+    constructor(type, init) {
+      this.type = type;
+      this.bubbles = !!(init && init.bubbles);
+      this.cancelable = !!(init && init.cancelable);
+    }
+  };
+}
+
+function cover43Tree(panelClass) {
+  const doc = new MiniEl("div");
+  const panels = el("div", { class: "cover-editor-panel-canvas" });
+  const panel = el("div", { class: panelClass });
+  const canvas = el("canvas", { id: "editor_4_3" });
+  panel.append(el("div", { text: "首页推荐封面（4:3）" }));
+  panel.append(canvas);
+  panels.append(panel);
+  doc.append(panels);
+  return { doc, canvas };
+}
+
+/**
+ * 封面弹窗桩。空画布 / 已有画布、同步确认、签名不变都可以配。
+ * waitForTimeout 不真的睡觉，轮询次数由调用方的回合数决定。
+ */
+function createCoverPage(options) {
+  const opts = options || {};
+  const doc = new MiniEl("div");
+  const page = {
+    doc,
+    trace: [],
+    uploads: [],
+    timeouts: [],
+    publishClicks: 0,
+    syncClicks: 0,
+    decoyClicks: 0,
+    submitClicks: 0,
+    canvas: null,
+    dialog: null,
+  };
+  const main = el("div", { class: "cover-main" });
+  if (opts.initialBackground) {
+    const img = el("div", { class: "cover-img", text: "封面设置" });
+    img.style.backgroundImage = opts.initialBackground;
+    img.setAttribute("src", "data:image/png;base64,old-src");
+    img.onClick = () => page.trace.push("entry:img");
+    main.append(img);
+  } else {
+    const empty = el("div", { class: "cover-empty" });
+    empty.onClick = () => page.trace.push("entry:empty");
+    const icon = el("img", { class: "add-icon" });
+    icon.setAttribute("src", "data:image/png;base64,add");
+    main.append(empty);
+    main.append(icon);
+  }
+  doc.append(main);
+
+  const decoy = el("button", {
+    class: "bcc-button bcc-button--primary",
+    text: "确认同步",
+  });
+  decoy.onClick = () => {
+    page.decoyClicks += 1;
+  };
+  doc.append(decoy);
+
+  const dialog = el("div", { class: "cover-editor bcc-dialog__wrap" });
+  dialog.rect = { x: 0, y: 0, left: 0, top: 0, width: 800, height: 600 };
+  page.dialog = dialog;
+  if (opts.emptyCanvas) {
+    const empty16 = el("div", {
+      class: "cover-editor-panel-canvas-empty ratio_16_9",
+    });
+    empty16.append(el("input", { type: "file" }));
+    const empty43 = el("div", {
+      class: "cover-editor-panel-canvas-empty ratio_4_3",
+    });
+    empty43.append(el("input", { type: "file" }));
+    dialog.append(empty16);
+    dialog.append(empty43);
+  } else {
+    const panels = el("div", { class: "cover-editor-panel-canvas" });
+    const panel43 = el("div", { class: opts.inactive43 ? "inactive" : "active" });
+    const canvas = el("canvas", { id: "editor_4_3" });
+    canvas.dispatchEvent = (ev) => {
+      canvas.dispatched.push(ev);
+      if (ev && ev.type === "mousedown") page.trace.push("activate");
+    };
+    panel43.append(el("div", { text: "首页推荐封面（4:3）" }));
+    panel43.append(canvas);
+    const panel169 = el("div", { class: opts.inactive43 ? "active" : "inactive" });
+    panel169.append(el("div", { text: "个人空间封面（16:9）" }));
+    panel169.append(el("canvas", { id: "editor_16_9" }));
+    panels.append(panel43);
+    panels.append(panel169);
+    dialog.append(panels);
+    const upload = el("div", { class: "cover-upload" });
+    upload.append(el("input", { type: "file" }));
+    dialog.append(upload);
+    page.canvas = canvas;
+  }
+  const actions = el("div", { class: "cover-editor-content-right-bottom" });
+  const submit = el("div", { class: "button submit", text: "完成" });
+  actions.append(submit);
+  dialog.append(actions);
+  doc.append(dialog);
+
+  const syncWrap = el("div", { class: "bcc-dialog" });
+  const syncContent = el("div", {
+    class: "sync-confirm-content",
+    text: "未修改可能导致不同场景封面展示不一致。是否将「4:3封面」的改动同步到「16:9封面」？",
+  });
+  syncContent.rect = { x: 0, y: 0, left: 0, top: 0, width: 0, height: 0 };
+  const syncBtn = el("button", {
+    class: "bcc-button bcc-button--primary",
+    text: "确认同步",
+  });
+  syncBtn.onClick = () => {
+    page.syncClicks += 1;
+    page.trace.push("sync");
+  };
+  syncWrap.append(syncContent);
+  syncWrap.append(syncBtn);
+  doc.append(syncWrap);
+
+  const publishWrap = el("div", { class: "submit-container" });
+  const publish = el("button", { class: "submit-add", text: "立即投稿" });
+  publish.onClick = () => {
+    page.publishClicks += 1;
+    page.trace.push("publish");
+  };
+  publishWrap.append(publish);
+  doc.append(publishWrap);
+
+  function applySuccess() {
+    dialog.rect = { x: 0, y: 0, left: 0, top: 0, width: 0, height: 0 };
+    let img = main.querySelector(".cover-img");
+    if (!img) {
+      img = el("div", { class: "cover-img", text: "封面设置" });
+      main.append(img);
+    }
+    img.setAttribute("src", "data:image/png;base64,not-signature");
+    img.style.backgroundImage =
+      opts.nextBackground ||
+      'url("https://archive.biliimg.com/bfs/archive/applied.jpg")';
+  }
+
+  submit.onClick = () => {
+    page.submitClicks += 1;
+    page.trace.push("submit");
+    if (opts.sync && page.submitClicks === 1) {
+      syncContent.rect = { x: 0, y: 0, left: 0, top: 0, width: 320, height: 80 };
+      return;
+    }
+    if (opts.stuck) return;
+    applySuccess();
+  };
+
+  page.waitForSelector = async (sel) => {
+    const node = doc.querySelector(sel);
+    if (!node) throw new Error("未找到 " + sel);
+    return node;
+  };
+  page.waitForTimeout = async (ms) => {
+    page.timeouts.push(ms);
+  };
+  page.click = async (sel) => {
+    const node = doc.querySelector(sel);
+    if (node && typeof node.click === "function") node.click();
+    return node;
+  };
+  page.$ = async (sel) => {
+    const node = doc.querySelector(sel);
+    if (!node) return null;
+    node.uploadFile = async (file) => {
+      page.uploads.push({
+        selector: sel,
+        file,
+        parentClass: node.parentElement ? node.parentElement.className : "",
+      });
+      page.trace.push("upload");
+    };
+    return node;
+  };
+  page.evaluate = async (fn, arg) => {
+    const prev = global.document;
+    global.document = doc;
+    try {
+      return fn(arg);
+    } finally {
+      if (prev === undefined) delete global.document;
+      else global.document = prev;
+    }
+  };
+  page.evaluateHandle = async (fn) => {
+    const prev = global.document;
+    global.document = doc;
+    let found = null;
+    try {
+      found = typeof fn === "function" ? fn(doc) : null;
+    } finally {
+      if (prev === undefined) delete global.document;
+      else global.document = prev;
+    }
+    return {
+      asElement() {
+        return found;
+      },
+      dispose() {},
+    };
   };
   return page;
 }
@@ -413,8 +641,214 @@ async function main() {
   const clickAt = src.indexOf("await page.click(BLBL_SELECTORS.submitAdd");
   assert.ok(finalAt > 0 && clickAt > finalAt, "终检必须在点击发布之前");
   assert.ok(src.includes("2026-12-01 真机校准"));
+  assert.ok(src.includes("2026-12-01 真机校准第 2 轮"));
+  assert.ok(!/resolveBlbl16x9Cover\s*\(/.test(src), "blbl 不再调用 1920×1080 合成");
+  assert.ok(src.includes("resolveDualCoversForUpload"));
   assert.ok(!/noRetry\s*:\s*true/.test(src), "点击前失败不得标记 noRetry");
   console.log("click order passed");
+
+  installMouseEvent();
+  assert.strictEqual(
+    blbl.BLBL_SELECTORS.coverEmpty43Input,
+    '.cover-editor-panel-canvas-empty.ratio_4_3 input[type="file"]'
+  );
+  assert.strictEqual(
+    blbl.BLBL_SELECTORS.coverUploadInput,
+    '.cover-editor .cover-upload input[type="file"]'
+  );
+  assert.strictEqual(blbl.BLBL_SELECTORS.coverCanvas43, "#editor_4_3");
+  assert.strictEqual(blbl.BLBL_SELECTORS.coverSync, ".sync-confirm-content");
+  assert.strictEqual(blbl.BLBL_COVER_DIALOG_SETTLE_MS, 1500);
+  assert.strictEqual(blbl.BLBL_COVER_UPLOAD_SETTLE_MS, 4000);
+  assert.strictEqual(blbl.BLBL_COVER_SYNC_TIMEOUT_MS, 10000);
+  assert.strictEqual(blbl.BLBL_COVER_CANVAS_TIMEOUT_MS, 15000);
+
+  const sigDoc = new MiniEl("div");
+  const sigMain = el("div", { class: "cover-main" });
+  const sigImg = el("div", { class: "cover-img", text: "封面设置" });
+  sigImg.setAttribute("src", "https://archive.biliimg.com/bfs/archive/from-src.jpg");
+  sigMain.style.backgroundImage = 'url("https://parent.example/ignored.jpg")';
+  sigMain.append(sigImg);
+  sigDoc.append(sigMain);
+  const sigEmpty = new MiniEl("div");
+  const emptyMain = el("div", { class: "cover-main" });
+  const addIcon = el("img", { class: "add-icon" });
+  addIcon.setAttribute("src", "data:image/png;base64,add");
+  emptyMain.append(el("div", { class: "cover-empty" }));
+  emptyMain.append(addIcon);
+  sigEmpty.append(emptyMain);
+  assert.strictEqual(blbl.readBlblMainCoverSignature(sigEmpty), "");
+  assert.strictEqual(blbl.readBlblMainCoverSignature(sigDoc), "");
+  sigImg.style.backgroundImage = "none";
+  assert.strictEqual(blbl.readBlblMainCoverSignature(sigDoc), "");
+  sigImg.style.backgroundImage =
+    'url("https://archive.biliimg.com/bfs/archive/from-bg.jpg")';
+  assert.strictEqual(
+    blbl.readBlblMainCoverSignature(sigDoc),
+    'url("https://archive.biliimg.com/bfs/archive/from-bg.jpg")'
+  );
+  console.log("cover signature reads backgroundImage");
+
+  const inactive = cover43Tree("inactive");
+  const switched = blbl.ensureBlblCover43Active(inactive.doc);
+  assert.strictEqual(switched.switched, true);
+  assert.deepStrictEqual(
+    inactive.canvas.dispatched.map((ev) => ev.type),
+    ["mousedown", "mouseup", "click"]
+  );
+  assert.ok(inactive.canvas.dispatched.every((ev) => ev.bubbles === true));
+  const active = cover43Tree("active");
+  const stayed = blbl.ensureBlblCover43Active(active.doc);
+  assert.strictEqual(stayed.switched, false);
+  assert.strictEqual(active.canvas.dispatched.length, 0);
+  console.log("cover 4:3 activate uses mousedown");
+
+  const entryEmpty = new MiniEl("div");
+  const entryMain = el("div", { class: "cover-main" });
+  entryMain.append(el("div", { class: "cover-empty" }));
+  entryEmpty.append(entryMain);
+  assert.strictEqual(blbl.blblCoverOpenKind(entryEmpty), "empty");
+  const entrySet = new MiniEl("div");
+  const setMain = el("div", { class: "cover-main" });
+  setMain.append(el("div", { class: "cover-empty" }));
+  setMain.append(el("div", { class: "cover-img", text: "封面设置" }));
+  entrySet.append(setMain);
+  assert.strictEqual(blbl.blblCoverOpenKind(entrySet), "img");
+  console.log("cover open entry passed");
+
+  const appliedBg = 'url("https://archive.biliimg.com/bfs/archive/applied.jpg")';
+  const noSync = createCoverPage({ inactive43: true, nextBackground: appliedBg });
+  const noSyncSig = await blbl.applyBlblCustomCover(noSync, "/tmp/cover-4x3.jpg");
+  assert.strictEqual(noSyncSig, appliedBg);
+  assert.ok(!noSyncSig.includes("data:image"));
+  assert.strictEqual(
+    noSync.doc.querySelector(".cover-main .cover-img").getAttribute("src"),
+    "data:image/png;base64,not-signature"
+  );
+  assert.strictEqual(noSync.dialog.rect.width, 0);
+  assert.strictEqual(noSync.syncClicks, 0);
+  assert.strictEqual(noSync.decoyClicks, 0);
+  assert.strictEqual(noSync.submitClicks, 1);
+  assert.strictEqual(noSync.publishClicks, 0);
+  assert.deepStrictEqual(noSync.trace, ["entry:empty", "activate", "upload", "submit"]);
+  assert.strictEqual(noSync.uploads.length, 1);
+  assert.strictEqual(noSync.uploads[0].selector, blbl.BLBL_SELECTORS.coverUploadInput);
+  assert.strictEqual(noSync.uploads[0].file, "/tmp/cover-4x3.jpg");
+  assert.deepStrictEqual(
+    noSync.canvas.dispatched.map((ev) => ev.type),
+    ["mousedown", "mouseup", "click"]
+  );
+  assert.strictEqual(noSync.timeouts.filter((ms) => ms === 1500).length, 1);
+  assert.strictEqual(noSync.timeouts.filter((ms) => ms === 4000).length, 1);
+  assert.strictEqual(noSync.timeouts.filter((ms) => ms === 500).length, 0);
+  console.log("cover closes without sync confirm");
+
+  const withSync = createCoverPage({ sync: true, nextBackground: appliedBg });
+  const syncSig = await blbl.applyBlblCustomCover(withSync, "/tmp/cover-4x3.jpg");
+  assert.strictEqual(syncSig, appliedBg);
+  assert.strictEqual(withSync.syncClicks, 1);
+  assert.strictEqual(withSync.decoyClicks, 0);
+  assert.strictEqual(withSync.submitClicks, 2);
+  assert.strictEqual(withSync.publishClicks, 0);
+  assert.deepStrictEqual(withSync.trace, [
+    "entry:empty",
+    "upload",
+    "submit",
+    "sync",
+    "submit",
+  ]);
+  assert.strictEqual(withSync.timeouts.filter((ms) => ms === 500).length, 0);
+  console.log("cover sync confirm then submit again");
+
+  const existing = createCoverPage({
+    initialBackground: 'url("https://archive.biliimg.com/bfs/archive/old.jpg")',
+    nextBackground: appliedBg,
+  });
+  const existingSig = await blbl.applyBlblCustomCover(existing, "/tmp/cover-4x3.jpg");
+  assert.strictEqual(existingSig, appliedBg);
+  assert.ok(existing.trace.includes("entry:img"));
+  assert.ok(!existing.trace.includes("entry:empty"));
+  assert.strictEqual(existing.publishClicks, 0);
+  console.log("existing cover clicks cover-img");
+
+  const stuck = createCoverPage({ stuck: true });
+  const logged = [];
+  const origError = console.error;
+  console.error = (...args) => {
+    logged.push(args.map((item) => String(item)).join(" "));
+  };
+  let passedCoverGate = false;
+  try {
+    await assert.rejects(
+      async () => {
+        await blbl.applyBlblCustomCover(stuck, "/tmp/cover-4x3.jpg");
+        passedCoverGate = true;
+        stuck.publishClicks += 1;
+      },
+      (err) => {
+        assert.strictEqual(
+          err.message,
+          "哔哩哔哩自定义封面设置失败（阶段=确认封面生效）"
+        );
+        assert.strictEqual(err.noRetry, undefined);
+        return true;
+      }
+    );
+  } finally {
+    console.error = origError;
+  }
+  assert.strictEqual(passedCoverGate, false);
+  assert.strictEqual(stuck.publishClicks, 0);
+  assert.ok(!stuck.trace.includes("publish"));
+  assert.ok(logged.some((line) => line.includes("当前签名=(空)")));
+  assert.strictEqual(stuck.timeouts.filter((ms) => ms === 4000).length, 1);
+  assert.strictEqual(
+    stuck.timeouts.filter((ms) => ms === blbl.BLBL_COVER_SYNC_INTERVAL_MS).length,
+    Math.round(blbl.BLBL_COVER_SYNC_TIMEOUT_MS / blbl.BLBL_COVER_SYNC_INTERVAL_MS)
+  );
+  assert.strictEqual(
+    stuck.timeouts.filter((ms) => ms === blbl.BLBL_COVER_CANVAS_INTERVAL_MS).length,
+    1 + Math.round(blbl.BLBL_COVER_CANVAS_TIMEOUT_MS / blbl.BLBL_COVER_CANVAS_INTERVAL_MS)
+  );
+  console.log("unchanged cover signature blocks publish");
+
+  const emptyCanvas = createCoverPage({ emptyCanvas: true, nextBackground: appliedBg });
+  const emptySig = await blbl.applyBlblCustomCover(emptyCanvas, "/tmp/cover-4x3.jpg");
+  assert.strictEqual(emptySig, appliedBg);
+  assert.strictEqual(emptyCanvas.uploads.length, 1);
+  assert.strictEqual(
+    emptyCanvas.uploads[0].selector,
+    blbl.BLBL_SELECTORS.coverEmpty43Input
+  );
+  assert.ok(emptyCanvas.uploads[0].parentClass.includes("ratio_4_3"));
+  assert.ok(!emptyCanvas.uploads[0].parentClass.includes("ratio_16_9"));
+  assert.ok(!emptyCanvas.trace.includes("activate"));
+  assert.strictEqual(emptyCanvas.publishClicks, 0);
+  console.log("empty canvas uses ratio_4_3 input");
+
+  const missingCover = createCoverPage();
+  await assert.rejects(
+    () =>
+      blbl.handleBlblCover(missingCover, {
+        data: { coverPath: "/tmp/mm-r39-no-such-vertical.jpg" },
+      }),
+    (err) => {
+      assert.strictEqual(err.message, "哔哩哔哩自定义封面设置失败（阶段=生成4:3）");
+      assert.strictEqual(err.noRetry, undefined);
+      return true;
+    }
+  );
+  assert.deepStrictEqual(missingCover.uploads, []);
+  assert.strictEqual(missingCover.publishClicks, 0);
+  assert.ok(!missingCover.trace.includes("entry:empty"));
+  console.log("missing vertical cover fails before upload");
+
+  const noCustom = createCoverPage();
+  await blbl.handleBlblCover(noCustom, { data: {} });
+  assert.deepStrictEqual(noCustom.uploads, []);
+  assert.strictEqual(noCustom.publishClicks, 0);
+  assert.ok(!noCustom.trace.includes("publish"));
+  console.log("no cover keeps auto frame path");
 
   assert.deepStrictEqual(cover.compute16x9CoverLayout(1440, 1080), {
     targetW: 1920,
