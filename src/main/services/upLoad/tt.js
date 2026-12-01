@@ -109,7 +109,9 @@ const {
   truncateToutiaoUploadCardHtml,
   shouldClickToutiaoCoverClip,
   shouldRetryToutiaoProgressMissing,
-  shouldSaveToutiaoDraft,
+  resolveToutiaoSubmitAction,
+  createToutiaoDraftAbortError,
+  TOUTIAO_DRAFT_ABORT_MESSAGE,
 } = ttPublishMode;
 // 已弃用：旧版页面靠这个 selector 勾「横屏」标签；新版同一位置变成了「作品声明」的
 // combine-tip-wrap（含虚构演绎），点了会污染创作声明，现在改用「存草稿」按钮检测横屏。
@@ -135,6 +137,30 @@ async function detectToutiaoHorizontal(page) {
     return true;
   } catch (_) {
     console.log("[tt] 未检测到「存草稿」按钮，按竖屏流程处理");
+    return false;
+  }
+}
+
+// 提交前再看一次「存草稿」按钮。竖屏页面没有它；草稿模式不能因此改去点发布。
+async function pageHasToutiaoDraftButton(page) {
+  try {
+    return await page.evaluate((selector) => {
+      const el = document.querySelector(selector);
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      return (
+        rect.width > 0 &&
+        rect.height > 0 &&
+        style.display !== "none" &&
+        style.visibility !== "hidden"
+      );
+    }, HORIZONTAL_DRAFT_SELECTOR);
+  } catch (e) {
+    console.warn(
+      "[tt] 读取「存草稿」按钮失败，按没有该按钮处理:",
+      getErrorMessage(e)
+    );
     return false;
   }
 }
@@ -826,18 +852,29 @@ export default async function (page, data, window, event) {
     await page.waitForTimeout(3000);
 
     console.log("[tt] 封面设置已完成，跳过“重新上传”按钮等待，直接进入提交");
-    const shouldSaveDraft = shouldSaveToutiaoDraft({
+    // 安全红线：用户要求存草稿时，页面没有「存草稿」按钮就停止，绝不改点「发布」。
+    // 竖屏发布页没有该按钮。重试也一样不能发，错误带 noRetry，失败回执会截图留证。
+    let hasDraftButton = false;
+    if (isDraftMode) {
+      hasDraftButton = await pageHasToutiaoDraftButton(page);
+    }
+    const submitAction = resolveToutiaoSubmitAction({
       requestedDraft: isDraftMode,
-      hasTagSelector,
+      hasDraftButton,
     });
-    // 草稿：竖屏无标签时不支持保存草稿，直接走发布。
     await page.waitForTimeout(1000);
     const urlBefore = readPageUrl(page);
+    if (submitAction === "abort") {
+      publishStage = "草稿模式停止";
+      console.warn(`[tt] ${TOUTIAO_DRAFT_ABORT_MESSAGE}，截图留证，不点击发布`);
+      throw createToutiaoDraftAbortError();
+    }
+    const shouldSaveDraft = submitAction === "draft";
     if (shouldSaveDraft) {
       publishStage = "点击保存草稿";
       await clickToutiaoFooterAction(page, { draft: true });
     } else {
-      // 发布
+      // 发布（仅非草稿模式会走到这里）
       publishStage = "点击发布";
       await clickToutiaoFooterAction(page, { draft: false });
     }
@@ -868,14 +905,17 @@ export default async function (page, data, window, event) {
     });
   } catch (e) {
     const detail = getErrorMessage(e);
+    const draftAbort = !!(e && e.toutiaoDraftAbort);
     console.error(`❌ 头条发布失败，阶段：${publishStage}`, e);
+    // 草稿中止：replyPublishFailure 会在当前画面截图。其他失败的重试规则不变。
     await replyPublishFailure({
       page,
       data,
       window,
       event,
-      message: `上传失败：${publishStage} - ${detail}`,
+      message: draftAbort ? e.message : `上传失败：${publishStage} - ${detail}`,
       closeWindow: false,
+      extraPayload: draftAbort ? { noRetry: true } : {},
     });
   }
 }

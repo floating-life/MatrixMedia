@@ -1,5 +1,41 @@
-function shouldSaveToutiaoDraft({ requestedDraft, hasTagSelector }) {
-  return Boolean(requestedDraft && hasTagSelector);
+/**
+ * 头条提交动作。
+ * requestedDraft && !hasDraftButton 必须是 "abort"：用户要草稿而页面没有「存草稿」时，
+ * 不能改去点「发布」（竖屏发布页没有草稿按钮，重试也一样不能发）。
+ *
+ * @returns {"draft" | "publish" | "abort"}
+ */
+function resolveToutiaoSubmitAction({ requestedDraft, hasDraftButton } = {}) {
+  if (requestedDraft && !hasDraftButton) return "abort";
+  if (requestedDraft && hasDraftButton) return "draft";
+  return "publish";
+}
+
+/** 兼容旧调用：只有动作是 draft 才返回 true。abort 不是“改去发布”。 */
+function shouldSaveToutiaoDraft({
+  requestedDraft,
+  hasTagSelector,
+  hasDraftButton,
+} = {}) {
+  const button = hasDraftButton != null ? hasDraftButton : hasTagSelector;
+  return (
+    resolveToutiaoSubmitAction({
+      requestedDraft,
+      hasDraftButton: button,
+    }) === "draft"
+  );
+}
+
+const TOUTIAO_DRAFT_ABORT_MESSAGE =
+  "头条竖屏视频页面无「存草稿」按钮，已按草稿模式停止，未发布";
+
+/** 草稿红线：没点任何提交按钮。noRetry，因为重试也没有草稿按钮、不能改去发布。 */
+function createToutiaoDraftAbortError() {
+  const err = new Error(TOUTIAO_DRAFT_ABORT_MESSAGE);
+  err.name = "ToutiaoDraftAbortError";
+  err.noRetry = true;
+  err.toutiaoDraftAbort = true;
+  return err;
 }
 
 function getToutiaoCoverMode({ hasTagSelector }) {
@@ -131,4 +167,7 @@ module.exports = {
   shouldRetryToutiaoProgressMissing,
   shouldClickToutiaoCoverClip,
   shouldSaveToutiaoDraft,
+  resolveToutiaoSubmitAction,
+  createToutiaoDraftAbortError,
+  TOUTIAO_DRAFT_ABORT_MESSAGE,
 };

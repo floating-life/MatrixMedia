@@ -117,9 +117,72 @@ function testSourceContract() {
   console.log("✓ tt.js 在点击发布前等待，超时打印卡片 HTML，不改点击后的重试规则");
 }
 
+function testSubmitAction() {
+  const decide = mode.resolveToutiaoSubmitAction;
+  assert.strictEqual(decide({ requestedDraft: true, hasDraftButton: true }), "draft");
+  assert.strictEqual(decide({ requestedDraft: true, hasDraftButton: false }), "abort");
+  assert.strictEqual(decide({ requestedDraft: false, hasDraftButton: true }), "publish");
+  assert.strictEqual(decide({ requestedDraft: false, hasDraftButton: false }), "publish");
+  assert.strictEqual(decide({ requestedDraft: 1, hasDraftButton: 0 }), "abort");
+  assert.strictEqual(decide({}), "publish");
+
+  assert.strictEqual(
+    mode.shouldSaveToutiaoDraft({ requestedDraft: true, hasTagSelector: true }),
+    true
+  );
+  assert.strictEqual(
+    mode.shouldSaveToutiaoDraft({ requestedDraft: true, hasTagSelector: false }),
+    false
+  );
+  assert.strictEqual(
+    mode.shouldSaveToutiaoDraft({ requestedDraft: false, hasTagSelector: true }),
+    false
+  );
+  assert.strictEqual(
+    mode.shouldSaveToutiaoDraft({ requestedDraft: false, hasTagSelector: false }),
+    false
+  );
+  assert.strictEqual(
+    mode.shouldSaveToutiaoDraft({
+      requestedDraft: true,
+      hasDraftButton: true,
+      hasTagSelector: false,
+    }),
+    true
+  );
+
+  const err = mode.createToutiaoDraftAbortError();
+  assert.strictEqual(
+    err.message,
+    "头条竖屏视频页面无「存草稿」按钮，已按草稿模式停止，未发布"
+  );
+  assert.strictEqual(err.message, mode.TOUTIAO_DRAFT_ABORT_MESSAGE);
+  assert.strictEqual(err.noRetry, true);
+  assert.strictEqual(err.toutiaoDraftAbort, true);
+
+  const ttSrc = fs.readFileSync(
+    path.join(root, "src/main/services/upLoad/tt.js"),
+    "utf8"
+  );
+  assert.ok(ttSrc.includes("resolveToutiaoSubmitAction"));
+  assert.ok(ttSrc.includes("createToutiaoDraftAbortError"));
+  assert.ok(ttSrc.includes("toutiaoDraftAbort"));
+  assert.ok(ttSrc.includes("noRetry: true"));
+  assert.ok(!ttSrc.includes("直接走发布"));
+  const abortAt = ttSrc.indexOf('submitAction === "abort"');
+  const clickAt = ttSrc.indexOf("await clickToutiaoFooterAction");
+  assert.ok(abortAt > 0 && clickAt > abortAt, "中止必须发生在任何提交点击之前");
+  const abortSlice = ttSrc.slice(abortAt, clickAt);
+  assert.ok(abortSlice.includes("throw createToutiaoDraftAbortError"));
+  assert.ok(!abortSlice.includes("clickToutiaoFooterAction"));
+  assert.ok(ttSrc.includes("replyPublishFailure"), "失败回执负责截图留证");
+  console.log("✓ 要草稿但没有存草稿按钮时中止；四种提交动作都覆盖");
+}
+
 testBusyAt100();
 testDoneCopy();
 testLegacyProgressOnly();
 testTimeoutAllowsRetry();
 testSourceContract();
+testSubmitAction();
 console.log("test-tt-publish-mode: ok");

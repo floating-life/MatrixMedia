@@ -545,6 +545,100 @@ function testBjhExactEquality() {
 /* ------------------------------------------------------------------ *
  * 3. Fake DOM：气泡关闭、可靠清空写入、终检重填、诊断日志、确定性失败不可重试
  * ------------------------------------------------------------------ */
+
+function fakeCoverMatches(node, sel) {
+  const raw = String(sel || "").trim();
+  if (!raw || raw.includes(",")) return false;
+  if (raw === "*") return true;
+  let rest = raw;
+  if (/^[a-zA-Z]/.test(raw) && !raw.startsWith("[")) {
+    const tagM = raw.match(/^([a-zA-Z][\w-]*)/);
+    if (!tagM || node.tagName.toLowerCase() !== tagM[1].toLowerCase()) return false;
+    rest = raw.slice(tagM[0].length);
+  }
+  if (!rest) return true;
+  const star = rest.match(/^\[class\*="([^"]+)"\]$/);
+  if (star) return String(node.className || "").includes(star[1]);
+  if (rest.startsWith(".")) {
+    return String(node.className || "")
+      .split(/\s+/)
+      .includes(rest.slice(1));
+  }
+  return false;
+}
+
+function fakeCoverNode(tag, className, attrs = {}) {
+  const node = {
+    tagName: String(tag || "div").toUpperCase(),
+    className: className || "",
+    attrs: { ...attrs },
+    children: [],
+    style: {},
+    clicked: 0,
+    get src() {
+      return this.getAttribute("src") == null ? "" : String(this.attrs.src);
+    },
+    get textContent() {
+      return this.children.map((c) => c.textContent || "").join("");
+    },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    },
+    getBoundingClientRect() {
+      return { x: 0, y: 0, left: 0, top: 0, width: 160, height: 90 };
+    },
+    click() {
+      this.clicked += 1;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const child of n.children) {
+          if (fakeCoverMatches(child, sel)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(this);
+      return out;
+    },
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    },
+    append(child) {
+      this.children.push(child);
+      return this;
+    },
+  };
+  return node;
+}
+
+/** 2026-12-01 真机结构：.form-cover 里横版框、竖版框、智能推荐。 */
+function buildFakeBjhFormCover() {
+  const horizontalImg = fakeCoverNode("img", "", {
+    src: "https://baijiahao.baidu.com/bjh/picproxy?param=horizontal",
+  });
+  const verticalImg = fakeCoverNode("img", "", {
+    src: "https://baijiahao.baidu.com/bjh/picproxy?param=vertical",
+  });
+  const fileInput = fakeCoverNode("input", "", { name: "media", type: "file", accept: "image/*" });
+  const horizontal = fakeCoverNode("div", "cover-container cover-container-horizontal")
+    .append(fakeCoverNode("span", "cheetah-upload-wrapper", {}).append(fileInput))
+    .append(horizontalImg);
+  const vertical = fakeCoverNode("div", "cover-container cover-container-vertical").append(verticalImg);
+  const smart = fakeCoverNode("div", "smartRecomCovers_list")
+    .append(fakeCoverNode("img", "placeholder", { src: "" }))
+    .append(
+      fakeCoverNode("img", "", {
+        src: "https://baijiahao.baidu.com/bjh/picproxy?param=smart1",
+      })
+    );
+  const wrap = fakeCoverNode("div", "coverWrap_main").append(horizontal).append(vertical).append(smart);
+  return fakeCoverNode("div", "form-item-line-content-cover form-cover")
+    .append(fakeCoverNode("div", "form-label"))
+    .append(fakeCoverNode("div", "form-inner-wrap").append(wrap))
+    .append(fakeCoverNode("div", "qualityTip_note"));
+}
+
 function createFakeBjhEnv({
   initialText = "济公J04-豆腐坊泼脏水-审看版-v1",
   hasBubble = true,
@@ -700,33 +794,9 @@ function createFakeBjhEnv({
   };
 
   const execCommands = [];
-  // R38 封面闸门会读 #cover-tabs-container。空容器会空等 90s，这里补一张有效横版封面。
-  const coverImg = {
-    tagName: "IMG",
-    src: "https://pic.baidu.com/bjh-horizontal-cover.jpg",
-    getAttribute(name) {
-      if (name === "src") return "https://pic.baidu.com/bjh-horizontal-cover.jpg";
-      return null;
-    },
-    getBoundingClientRect() {
-      return { x: 0, y: 0, left: 0, top: 0, width: 160, height: 90 };
-    },
-    style: { backgroundImage: "" },
-  };
-  const coverContainer = {
-    id: "cover-tabs-container",
-    querySelector(sel) {
-      if (sel === ".cheetah-progress-inner") return null;
-      if (sel === "img") return coverImg;
-      return null;
-    },
-    querySelectorAll(sel) {
-      if (sel === "img") return [coverImg];
-      if (sel === ".cheetah-progress-inner") return [];
-      if (sel === "*") return [coverImg];
-      return [];
-    },
-  };
+  // 封面区是 .form-cover，不是视频缩略图。没给封面时会点智能推荐第 1 张，
+  // 再要求第 1 个 cover-container 里已有非 placeholder 的图。
+  const formCover = buildFakeBjhFormCover();
   const doc = {
     activeElement: null,
     body: { textContent: "", innerText: "" },
@@ -782,9 +852,7 @@ function createFakeBjhEnv({
       if (sel === ".cheetah-message.cheetah-message-top") {
         return clickedOnce && afterClickToast ? toastEl : null;
       }
-      if (sel === "#cover-tabs-container") {
-        return coverContainer;
-      }
+      if (sel === ".form-cover") return formCover;
       return null;
     },
     querySelectorAll(sel) {

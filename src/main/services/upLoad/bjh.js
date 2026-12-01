@@ -1,4 +1,6 @@
+import fs from "fs";
 import path from "path";
+import * as coverCompat from "../coverCompat.js";
 import {
   readPageUrl,
   replyPublishFailure,
@@ -919,23 +921,55 @@ export async function ensureBjhDescription(
 }
 
 /**
- * 百家号视频发布页封面区选择器【待真机校准】。
- * 2026-12-01：进度条消失后仍会弹出「请添加横版封面」，说明自动抽帧可能还没落成封面图。
- * container / progress 沿用现有上传进度等待；封面图节点位置未经真机 DOM 核对。
- * diagnosticSelector 只用于容器找不到时的诊断，不能当作放行条件。
+ * 百家号视频发布页封面选择器。2026-12-01 真机校准。
+ *
+ * #cover-tabs-container 是视频缩略图区（里面是视频 blob 缩略图 + 「更换」视频的
+ * input[accept=.mp4…]），不是封面区。只拿它下面的 .cheetah-progress-inner 判断视频是否仍在上传。
+ *
+ * 真正的封面区：
+ * div.form-item-line-content-cover.form-cover
+ *   div.form-label「设置封面」
+ *   div.form-inner-wrap > div[class*=coverWrap]
+ *     div[class*=cover-container]   ← 第 1 个：横版（框 221×130）
+ *       span.cheetah-upload-wrapper … input[name="media"][type="file"][accept="image/*"]
+ *         文字「选择封面」(data-testid=select-cover)
+ *     div[class*=cover-container]   ← 第 2 个：竖版（框 93×130）
+ *       同上 input[name="media"]
+ *     div[class*=smartRecomCovers]「智能推荐封面」（加载中时 img.placeholder）
+ *   div[class*=qualityTip]「优质横竖版封面，有助于获得更多流量」
+ *
+ * 往第 1 个 input[name=media] 上传横版图后，弹出 .cheetah-modal-wrap
+ * （tabs「封面截取 / AI 封面」，含「横版封面预览 (16:9)」「去编辑」「确定」）。
+ * 两个 cover-container 都会出现 img（src 为 baijiahao picproxy）。
+ * 点对话框里文字「确定」的 button.cheetah-btn-primary 后，存草稿才不再报「封面图不能为空」。
  */
 export const BJH_COVER_SELECTORS = Object.freeze({
-  containerSelector: "#cover-tabs-container",
-  diagnosticSelector: "#cover-tabs-container, [id*='cover'], [class*='cover']",
+  videoThumbContainerSelector: "#cover-tabs-container",
   progressSelector: ".cheetah-progress-inner",
+  formCoverSelector: ".form-cover",
+  coverContainerSelector: '[class*="cover-container"]',
+  coverFileInputSelector: 'input[name="media"][type="file"]',
+  horizontalCoverInputSelector:
+    '.form-cover [class*="cover-container"] input[name="media"][type="file"]',
+  modalSelector: ".cheetah-modal-wrap",
+  modalConfirmText: "确定",
+  smartRecommendSelector: '[class*="smartRecomCovers"]',
+  placeholderClassFragment: "placeholder",
+  diagnosticSelector:
+    '.form-cover, [class*="cover-container"], [class*="smartRecomCovers"]',
 });
 
+/** 没给封面时，等智能推荐封面出现并点上的上限。 */
 export const BJH_COVER_READY_TIMEOUT_MS = 90 * 1000;
+/** 自定义封面上传并点「确定」之后，等横版封面落成的上限。 */
+export const BJH_CUSTOM_COVER_READY_TIMEOUT_MS = 20 * 1000;
 export const BJH_COVER_READY_INTERVAL_MS = 2000;
+export const BJH_COVER_MODAL_APPEAR_MS = 15 * 1000;
+export const BJH_COVER_MODAL_GONE_MS = 10 * 1000;
 
 /** 固定文案。未点击发布，故意不打 noRetry，外层可以按现有规则重试。 */
 export const BJH_COVER_NOT_READY_MESSAGE =
-  "百家号横版封面未生成（等待 90s），未点击发布，可安全重发";
+  "百家号封面未就绪（等待 90s），未点击发布，可安全重发";
 
 export function createBjhCoverNotReadyError() {
   const err = new Error(BJH_COVER_NOT_READY_MESSAGE);
@@ -943,70 +977,347 @@ export function createBjhCoverNotReadyError() {
   return err;
 }
 
+/** 自定义封面某一步失败。未点击发布，不打 noRetry。阶段写进文案，便于对真机日志。 */
+export function bjhCustomCoverFailedMessage(stage) {
+  return `百家号自定义封面设置失败（阶段=${stage || "未知"}），未点击发布，可安全重发`;
+}
+
+export function createBjhCustomCoverFailedError(stage) {
+  const err = new Error(bjhCustomCoverFailedMessage(stage));
+  err.bjhCoverNotReady = true;
+  err.bjhCustomCoverFailed = true;
+  err.bjhCoverStage = stage || "未知";
+  return err;
+}
+
 /**
- * 判断封面区是否已有可用横版封面。纯函数，不点击、不改 DOM。
- * 必须自包含（不引用模块内其他绑定），上传流程会把它序列化进页面执行。
+ * 判断 .form-cover 里第 1 个 cover-container（横版）是否已有可用封面。
+ * 纯函数，不点击、不改 DOM。必须自包含（不引用模块内其他绑定），
+ * 上传流程会把它序列化进页面执行。
  *
- * 就绪：容器内有可见 img，且 src 非空、不是 data: 空图；或元素已设置背景图。
- * 进度条仍可见时不算就绪。容器不存在不算就绪（调用方超时后打诊断，不得放行）。
+ * 就绪：第 1 个 cover-container 里有 img，src 非空、不是 data:、类名不含 placeholder。
+ * 竖版有图会记在 verticalReady 里，但不作为放行条件。
+ * 不看视频缩略图区。
  *
  * @param {Document} doc
  * @param {typeof BJH_COVER_SELECTORS} [cfg]
  */
 export function bjhCoverReadyState(doc, cfg) {
   cfg = cfg || {};
-  var containerSelector = cfg.containerSelector || "#cover-tabs-container";
-  var progressSelector = cfg.progressSelector || ".cheetah-progress-inner";
+  var formSelector = cfg.formCoverSelector || ".form-cover";
+  var boxSelector = cfg.coverContainerSelector || '[class*="cover-container"]';
+  var placeholderMark = String(cfg.placeholderClassFragment || "placeholder").toLowerCase();
 
-  function emptyState(reason, containerFound, imgs, backgroundSet) {
+  function result(ready, reason, extra) {
+    extra = extra || {};
     return {
-      ready: false,
+      ready: !!ready,
       reason: reason,
-      containerFound: !!containerFound,
-      imgs: imgs || [],
-      backgroundSet: !!backgroundSet,
+      formFound: !!extra.formFound,
+      containerFound: !!extra.containerFound,
+      imgs: extra.imgs || [],
+      verticalReady: !!extra.verticalReady,
     };
   }
-  function isEmptyDataImage(src) {
-    var s = String(src || "").replace(/\s+/g, "");
-    if (s.toLowerCase().indexOf("data:") !== 0) return false;
-    var comma = s.indexOf(",");
-    var payload = comma < 0 ? "" : s.slice(comma + 1);
-    if (!payload) return true;
-    if (payload.length < 32) return true;
-    if (payload.indexOf("R0lGODlhAQAB") !== -1) return true;
-    if (payload.indexOf("iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB") !== -1) return true;
-    return false;
+  function classNameOf(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (el.className && typeof el.className.baseVal === "string") return el.className.baseVal;
+    if (el.getAttribute) return String(el.getAttribute("class") || "");
+    return "";
   }
-  function isUsableImgSrc(src) {
-    var s = String(src || "").trim();
-    if (!s) return false;
-    if (s.toLowerCase().indexOf("data:") === 0) return !isEmptyDataImage(s);
-    if (s.toLowerCase() === "about:blank") return false;
-    return true;
+  function isPlaceholder(el) {
+    if (!placeholderMark) return false;
+    return classNameOf(el).toLowerCase().indexOf(placeholderMark) !== -1;
   }
-  function readImgSrc(img) {
+  function readSrc(img) {
     if (!img) return "";
     var attr = null;
     if (img.getAttribute) attr = img.getAttribute("src");
     if (attr != null && String(attr).trim() === "") return "";
-    if (attr == null || String(attr).trim() === "") {
-      if (typeof img.src === "string") return String(img.src).trim();
-      return "";
+    if (attr != null && String(attr).trim()) {
+      var raw = String(attr).trim();
+      if (raw.toLowerCase().indexOf("data:") === 0) return raw;
+      if (typeof img.src === "string" && img.src.trim()) return img.src.trim();
+      return raw;
     }
-    var raw = String(attr).trim();
-    if (raw.toLowerCase().indexOf("data:") === 0) return raw;
-    if (typeof img.src === "string" && img.src.trim()) return img.src.trim();
-    return raw;
+    if (typeof img.src === "string") return img.src.trim();
+    return "";
+  }
+  function usable(img) {
+    if (!img || isPlaceholder(img)) return false;
+    var src = readSrc(img);
+    if (!src) return false;
+    if (src.toLowerCase().indexOf("data:") === 0) return false;
+    return true;
+  }
+  function listImgs(container) {
+    var imgs = [];
+    if (!container || typeof container.querySelectorAll !== "function") return imgs;
+    var nodes = [];
+    try {
+      nodes = container.querySelectorAll("img");
+    } catch (e) {
+      nodes = [];
+    }
+    var n = nodes && typeof nodes.length === "number" ? nodes.length : 0;
+    for (var i = 0; i < n && imgs.length < 20; i++) {
+      var src = readSrc(nodes[i]);
+      imgs.push({
+        src: String(src || "").slice(0, 180),
+        placeholder: isPlaceholder(nodes[i]),
+        usable: usable(nodes[i]),
+      });
+    }
+    return imgs;
+  }
+  function boxesOf(form) {
+    var boxes = [];
+    if (!form || typeof form.querySelectorAll !== "function") return boxes;
+    var found = [];
+    try {
+      found = form.querySelectorAll(boxSelector);
+    } catch (e) {
+      found = [];
+    }
+    var n = found && typeof found.length === "number" ? found.length : 0;
+    for (var i = 0; i < n; i++) boxes.push(found[i]);
+    return boxes;
+  }
+  function anyUsable(imgs) {
+    for (var i = 0; i < imgs.length; i++) {
+      if (imgs[i].usable) return true;
+    }
+    return false;
+  }
+
+  if (!doc || typeof doc.querySelector !== "function") {
+    return result(false, "form-missing");
+  }
+  var form = null;
+  try {
+    form = doc.querySelector(formSelector);
+  } catch (e) {
+    form = null;
+  }
+  if (!form) return result(false, "form-missing");
+
+  var boxes = boxesOf(form);
+  if (!boxes.length) return result(false, "container-missing", { formFound: true });
+
+  var firstImgs = listImgs(boxes[0]);
+  var secondImgs = boxes.length > 1 ? listImgs(boxes[1]) : [];
+  var verticalOk = anyUsable(secondImgs);
+  if (anyUsable(firstImgs)) {
+    return result(true, "img", {
+      formFound: true,
+      containerFound: true,
+      imgs: firstImgs,
+      verticalReady: verticalOk,
+    });
+  }
+  var reason = "no-cover";
+  if (firstImgs.length) {
+    if (firstImgs[0].placeholder) reason = "placeholder";
+    else if (String(firstImgs[0].src || "").toLowerCase().indexOf("data:") === 0) reason = "data-uri";
+    else if (!firstImgs[0].src) reason = "empty-src";
+  }
+  return result(false, reason, {
+    formFound: true,
+    containerFound: true,
+    imgs: firstImgs,
+    verticalReady: verticalOk,
+  });
+}
+
+/**
+ * 智能推荐封面里是否已有可点的非 placeholder 图。纯函数，自包含。
+ * @param {Document} doc
+ * @param {typeof BJH_COVER_SELECTORS} [cfg]
+ */
+export function bjhSmartRecommendState(doc, cfg) {
+  cfg = cfg || {};
+  var formSelector = cfg.formCoverSelector || ".form-cover";
+  var smartSelector = cfg.smartRecommendSelector || '[class*="smartRecomCovers"]';
+  var placeholderMark = String(cfg.placeholderClassFragment || "placeholder").toLowerCase();
+
+  function classNameOf(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (el.className && typeof el.className.baseVal === "string") return el.className.baseVal;
+    if (el.getAttribute) return String(el.getAttribute("class") || "");
+    return "";
+  }
+  function isPlaceholder(el) {
+    if (!placeholderMark) return false;
+    return classNameOf(el).toLowerCase().indexOf(placeholderMark) !== -1;
+  }
+  function readSrc(img) {
+    if (!img) return "";
+    var attr = null;
+    if (img.getAttribute) attr = img.getAttribute("src");
+    if (attr != null && String(attr).trim() === "") return "";
+    if (attr != null && String(attr).trim()) {
+      var raw = String(attr).trim();
+      if (raw.toLowerCase().indexOf("data:") === 0) return raw;
+      if (typeof img.src === "string" && img.src.trim()) return img.src.trim();
+      return raw;
+    }
+    if (typeof img.src === "string") return img.src.trim();
+    return "";
+  }
+  function usable(img) {
+    if (!img || isPlaceholder(img)) return false;
+    var src = readSrc(img);
+    if (!src) return false;
+    if (src.toLowerCase().indexOf("data:") === 0) return false;
+    return true;
+  }
+
+  if (!doc || typeof doc.querySelector !== "function") {
+    return { ready: false, reason: "form-missing", imgs: [] };
+  }
+  var form = null;
+  try {
+    form = doc.querySelector(formSelector);
+  } catch (e) {
+    form = null;
+  }
+  if (!form || typeof form.querySelector !== "function") {
+    return { ready: false, reason: "form-missing", imgs: [] };
+  }
+  var smart = null;
+  try {
+    smart = form.querySelector(smartSelector);
+  } catch (e2) {
+    smart = null;
+  }
+  if (!smart || typeof smart.querySelectorAll !== "function") {
+    return { ready: false, reason: "smart-missing", imgs: [] };
+  }
+  var nodes = [];
+  try {
+    nodes = smart.querySelectorAll("img");
+  } catch (e3) {
+    nodes = [];
+  }
+  var imgs = [];
+  var n = nodes && typeof nodes.length === "number" ? nodes.length : 0;
+  var ready = false;
+  for (var i = 0; i < n && imgs.length < 20; i++) {
+    var src = readSrc(nodes[i]);
+    var ok = usable(nodes[i]);
+    if (ok) ready = true;
+    imgs.push({
+      src: String(src || "").slice(0, 180),
+      placeholder: isPlaceholder(nodes[i]),
+      usable: ok,
+    });
+  }
+  return { ready: ready, reason: ready ? "img" : "no-cover", imgs: imgs };
+}
+
+/**
+ * 点击智能推荐里第 1 张非 placeholder 图。纯函数式 DOM 操作，自包含。
+ * @param {Document} doc
+ * @param {typeof BJH_COVER_SELECTORS} [cfg]
+ */
+export function clickBjhSmartRecommendCover(doc, cfg) {
+  cfg = cfg || {};
+  var formSelector = cfg.formCoverSelector || ".form-cover";
+  var smartSelector = cfg.smartRecommendSelector || '[class*="smartRecomCovers"]';
+  var placeholderMark = String(cfg.placeholderClassFragment || "placeholder").toLowerCase();
+
+  function classNameOf(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (el.className && typeof el.className.baseVal === "string") return el.className.baseVal;
+    if (el.getAttribute) return String(el.getAttribute("class") || "");
+    return "";
+  }
+  function readSrc(img) {
+    if (!img) return "";
+    var attr = null;
+    if (img.getAttribute) attr = img.getAttribute("src");
+    if (attr != null && String(attr).trim() === "") return "";
+    if (attr != null && String(attr).trim()) {
+      var raw = String(attr).trim();
+      if (raw.toLowerCase().indexOf("data:") === 0) return raw;
+      if (typeof img.src === "string" && img.src.trim()) return img.src.trim();
+      return raw;
+    }
+    if (typeof img.src === "string") return img.src.trim();
+    return "";
+  }
+  function usable(img) {
+    if (!img) return false;
+    if (placeholderMark && classNameOf(img).toLowerCase().indexOf(placeholderMark) !== -1) {
+      return false;
+    }
+    var src = readSrc(img);
+    if (!src) return false;
+    if (src.toLowerCase().indexOf("data:") === 0) return false;
+    return true;
+  }
+
+  if (!doc || typeof doc.querySelector !== "function") {
+    return { clicked: false, reason: "form-missing" };
+  }
+  var form = null;
+  try {
+    form = doc.querySelector(formSelector);
+  } catch (e) {
+    form = null;
+  }
+  var smart = form && form.querySelector ? form.querySelector(smartSelector) : null;
+  if (!smart || typeof smart.querySelectorAll !== "function") {
+    return { clicked: false, reason: "smart-missing" };
+  }
+  var nodes = smart.querySelectorAll("img");
+  var n = nodes && typeof nodes.length === "number" ? nodes.length : 0;
+  for (var i = 0; i < n; i++) {
+    if (!usable(nodes[i])) continue;
+    if (typeof nodes[i].click === "function") nodes[i].click();
+    return { clicked: true, src: readSrc(nodes[i]).slice(0, 180), index: i };
+  }
+  return { clicked: false, reason: "no-cover" };
+}
+
+/**
+ * 点可见 .cheetah-modal-wrap 里文字为「确定」的按钮。优先 button.cheetah-btn-primary。
+ * 自包含，供页面内执行。
+ * @param {Document} doc
+ * @param {typeof BJH_COVER_SELECTORS} [cfg]
+ */
+export function clickBjhCoverModalConfirm(doc, cfg) {
+  cfg = cfg || {};
+  var modalSelector = cfg.modalSelector || ".cheetah-modal-wrap";
+  var confirmText = String(cfg.modalConfirmText || "确定").replace(/\s+/g, "");
+
+  function classNameOf(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (el.getAttribute) return String(el.getAttribute("class") || "");
+    return "";
+  }
+  function textOf(el) {
+    var raw = "";
+    if (!el) return "";
+    if (el.innerText != null && String(el.innerText).trim()) raw = el.innerText;
+    else raw = el.textContent || "";
+    return String(raw).replace(/\s+/g, "");
   }
   function isShown(el) {
-    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    if (!el || typeof el.getBoundingClientRect !== "function") return true;
     var r = el.getBoundingClientRect();
-    if (!r || r.width <= 0 || r.height <= 0) return false;
+    if (r && (r.width <= 0 || r.height <= 0)) return false;
     if (typeof getComputedStyle === "function") {
       try {
         var st = getComputedStyle(el);
-        if (st && (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")) {
+        if (
+          st &&
+          (st.display === "none" || st.visibility === "hidden" || st.opacity === "0")
+        ) {
           return false;
         }
       } catch (e) {
@@ -1015,140 +1326,60 @@ export function bjhCoverReadyState(doc, cfg) {
     }
     return true;
   }
-  function cssUrl(bg) {
-    var s = String(bg || "");
-    var idx = s.toLowerCase().indexOf("url(");
-    if (idx < 0) return "";
-    var rest = s.slice(idx + 4).replace(/^\s+/, "");
-    var quote = "";
-    if (rest.charAt(0) === '"' || rest.charAt(0) === "'") {
-      quote = rest.charAt(0);
-      rest = rest.slice(1);
-      var end = rest.indexOf(quote);
-      return end < 0 ? rest : rest.slice(0, end);
-    }
-    var end2 = rest.indexOf(")");
-    return (end2 < 0 ? rest : rest.slice(0, end2)).replace(/\s+$/, "");
-  }
-  function backgroundOf(el) {
-    if (!el) return "";
-    var inline = el.style && el.style.backgroundImage;
-    if (inline && inline !== "none") return String(inline);
-    if (typeof getComputedStyle === "function") {
-      try {
-        var st = getComputedStyle(el);
-        if (st && st.backgroundImage && st.backgroundImage !== "none") {
-          return String(st.backgroundImage);
-        }
-      } catch (e) {
-        /* ignore */
-      }
-    }
-    return "";
-  }
-  function listImgs(container) {
-    var imgs = [];
-    if (!container || typeof container.querySelectorAll !== "function") return imgs;
-    var nodes = container.querySelectorAll("img");
-    var n = nodes && typeof nodes.length === "number" ? nodes.length : 0;
-    for (var i = 0; i < n && imgs.length < 20; i++) {
-      var src = readImgSrc(nodes[i]);
-      imgs.push({
-        src: String(src || "").slice(0, 180),
-        visible: isShown(nodes[i]),
-        usable: isShown(nodes[i]) && isUsableImgSrc(src),
-      });
-    }
-    return imgs;
-  }
-  function hasBackground(container) {
-    if (!container) return false;
-    var nodes = [container];
-    if (typeof container.querySelectorAll === "function") {
-      var extra = container.querySelectorAll("*");
-      var n = extra && typeof extra.length === "number" ? extra.length : 0;
-      for (var i = 0; i < n && nodes.length < 200; i++) nodes.push(extra[i]);
-    }
-    for (var j = 0; j < nodes.length; j++) {
-      if (isUsableImgSrc(cssUrl(backgroundOf(nodes[j])))) return true;
-    }
-    return false;
-  }
 
-  if (!doc || typeof doc.querySelector !== "function") {
-    return emptyState("container-missing", false, [], false);
+  if (!doc || typeof doc.querySelectorAll !== "function") {
+    return { clicked: false, reason: "no-doc" };
   }
-  var container = null;
+  var wraps = [];
   try {
-    container = doc.querySelector(containerSelector);
+    wraps = doc.querySelectorAll(modalSelector);
   } catch (e) {
-    container = null;
+    wraps = [];
   }
-  if (!container) return emptyState("container-missing", false, [], false);
-
-  if (typeof container.querySelectorAll === "function") {
+  var n = wraps && typeof wraps.length === "number" ? wraps.length : 0;
+  var fallback = null;
+  for (var i = 0; i < n; i++) {
+    if (!isShown(wraps[i]) || typeof wraps[i].querySelectorAll !== "function") continue;
+    var buttons = [];
     try {
-      var progresses = container.querySelectorAll(progressSelector);
-      var pn = progresses && typeof progresses.length === "number" ? progresses.length : 0;
-      for (var p = 0; p < pn; p++) {
-        if (isShown(progresses[p])) {
-          return emptyState("progress", true, listImgs(container), false);
-        }
-      }
+      buttons = wraps[i].querySelectorAll("button");
     } catch (e2) {
-      /* 进度条选择器无效时继续看封面图 */
+      buttons = [];
     }
-  } else if (typeof container.querySelector === "function") {
-    var oneProgress = null;
-    try {
-      oneProgress = container.querySelector(progressSelector);
-    } catch (e3) {
-      oneProgress = null;
-    }
-    if (oneProgress && isShown(oneProgress)) {
-      return emptyState("progress", true, [], false);
-    }
-  }
-
-  var imgs = listImgs(container);
-  for (var i = 0; i < imgs.length; i++) {
-    if (imgs[i].usable) {
-      return {
-        ready: true,
-        reason: "img",
-        containerFound: true,
-        imgs: imgs,
-        backgroundSet: false,
-      };
+    var bn = buttons && typeof buttons.length === "number" ? buttons.length : 0;
+    for (var j = 0; j < bn; j++) {
+      if (textOf(buttons[j]) !== confirmText) continue;
+      if (classNameOf(buttons[j]).indexOf("cheetah-btn-primary") !== -1) {
+        if (typeof buttons[j].click === "function") buttons[j].click();
+        return { clicked: true, primary: true };
+      }
+      if (!fallback) fallback = buttons[j];
     }
   }
-  if (hasBackground(container)) {
-    return {
-      ready: true,
-      reason: "background",
-      containerFound: true,
-      imgs: imgs,
-      backgroundSet: true,
-    };
+  if (fallback) {
+    if (typeof fallback.click === "function") fallback.click();
+    return { clicked: true, primary: false };
   }
-  return emptyState("no-cover", true, imgs, false);
+  return { clicked: false, reason: "no-confirm" };
 }
 
 /**
- * 容器缺失或超时时的诊断。纯函数，自包含。outerHTML 最多 1500 字。
+ * 封面区诊断。纯函数，自包含。outerHTML 最多 1500 字。
+ * 看的是 .form-cover，不是视频缩略图区。
  * @param {Document} doc
  * @param {typeof BJH_COVER_SELECTORS} [cfg]
  */
 export function collectBjhCoverDiagnostics(doc, cfg) {
   cfg = cfg || {};
-  var containerSelector = cfg.containerSelector || "#cover-tabs-container";
+  var formSelector = cfg.formCoverSelector || ".form-cover";
   var diagnosticSelector =
-    cfg.diagnosticSelector || "#cover-tabs-container, [id*='cover'], [class*='cover']";
+    cfg.diagnosticSelector ||
+    '.form-cover, [class*="cover-container"], [class*="smartRecomCovers"]';
   var container = null;
   var nodes = [];
   if (doc && typeof doc.querySelector === "function") {
     try {
-      container = doc.querySelector(containerSelector);
+      container = doc.querySelector(formSelector);
     } catch (e) {
       container = null;
     }
@@ -1191,7 +1422,7 @@ export function collectBjhCoverDiagnostics(doc, cfg) {
       imgs = [];
     }
   }
-  return { outerHTML: html, imgs: imgs, containerFound: !!container };
+  return { outerHTML: html, imgs: imgs, containerFound: !!container, formFound: !!container };
 }
 
 function buildBjhPageFn(source, callExpr) {
@@ -1199,14 +1430,19 @@ function buildBjhPageFn(source, callExpr) {
 }
 
 /**
- * 进度条消失后轮询封面是否生成。超时不点击发布/存草稿。
- * 抛出的错误不是 createBjhDeterministicError：bjhClickDispatched 仍为 false，外层可以重试。
+ * 轮询 .form-cover 第 1 个 cover-container 是否已有横版封面。
+ * 超时不点击发布/存草稿。默认错误不打 noRetry。
+ * options.createError 用于自定义封面的「阶段=…」文案。
  */
 export async function waitForBjhHorizontalCover(page, options) {
   const timeoutMs =
     options && options.timeoutMs != null ? options.timeoutMs : BJH_COVER_READY_TIMEOUT_MS;
   const intervalMs =
     options && options.intervalMs != null ? options.intervalMs : BJH_COVER_READY_INTERVAL_MS;
+  const createError =
+    options && typeof options.createError === "function"
+      ? options.createError
+      : createBjhCoverNotReadyError;
   const selectors = BJH_COVER_SELECTORS;
   const checkFn = buildBjhPageFn(
     bjhCoverReadyState.toString(),
@@ -1242,7 +1478,248 @@ export async function waitForBjhHorizontalCover(page, options) {
   const imgs = diag && diag.imgs ? diag.imgs : (last && last.imgs) || [];
   console.warn(`[bjh][cover] 封面未就绪，封面区 outerHTML=${html}`);
   console.warn(`[bjh][cover] 封面未就绪，img 列表=${JSON.stringify(imgs)}`);
+  throw createError();
+}
+
+/**
+ * 没给封面：等「智能推荐封面」出现非 placeholder 的图（≤90s），点第 1 张，
+ * 再按横版 cover-container 判定。仍不就绪则抛可重试错误，不点发布。
+ */
+export async function waitForBjhSmartRecommendCover(page, options) {
+  const timeoutMs =
+    options && options.timeoutMs != null ? options.timeoutMs : BJH_COVER_READY_TIMEOUT_MS;
+  const intervalMs =
+    options && options.intervalMs != null ? options.intervalMs : BJH_COVER_READY_INTERVAL_MS;
+  const selectors = BJH_COVER_SELECTORS;
+  const smartFn = buildBjhPageFn(
+    bjhSmartRecommendState.toString(),
+    "return fn(document, cfg);"
+  );
+  const clickFn = buildBjhPageFn(
+    clickBjhSmartRecommendCover.toString(),
+    "return fn(document, cfg);"
+  );
+  const checkFn = buildBjhPageFn(
+    bjhCoverReadyState.toString(),
+    "return fn(document, cfg);"
+  );
+  const diagFn = buildBjhPageFn(
+    collectBjhCoverDiagnostics.toString(),
+    "return fn(document, cfg);"
+  );
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  console.log(
+    `[bjh][cover] 未提供自定义封面，等待智能推荐封面（最长 ${Math.round(timeoutMs / 1000)}s）`
+  );
+  let clicked = false;
+  let last = null;
+  while (true) {
+    if (!clicked) {
+      const smart = await page.evaluate(smartFn, selectors);
+      if (smart && smart.ready) {
+        const res = await page.evaluate(clickFn, selectors);
+        clicked = !!(res && res.clicked);
+        console.log(
+          `[bjh][cover] 点击智能推荐第 1 张 clicked=${clicked} src=${
+            (res && res.src) || ""
+          }`
+        );
+      }
+    }
+    if (clicked) {
+      last = await page.evaluate(checkFn, selectors);
+      if (last && last.ready) {
+        console.log(`[bjh][cover] 横版封面已就绪 reason=${last.reason}`);
+        return last;
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(intervalMs);
+  }
+  let diag = null;
+  try {
+    diag = await page.evaluate(diagFn, selectors);
+  } catch (e) {
+    console.warn(`[bjh][cover] 采集封面区诊断失败: ${(e && e.message) || e}`);
+  }
+  const html = diag && diag.outerHTML ? String(diag.outerHTML).slice(0, 1500) : "";
+  const imgs = diag && diag.imgs ? diag.imgs : (last && last.imgs) || [];
+  console.warn(`[bjh][cover] 封面未就绪，封面区 outerHTML=${html}`);
+  console.warn(`[bjh][cover] 封面未就绪，img 列表=${JSON.stringify(imgs)}`);
   throw createBjhCoverNotReadyError();
+}
+
+/**
+ * 有横封面用 4:3→16:9 模糊补边，只有竖封面用竖图→16:9。
+ * 复用 coverCompat 的 1920×1080 生成。生成失败且原图还在时回退原图，不中止到这一步。
+ */
+export async function resolveBjh16x9CoverFile({ coverPath = "", coverPathH = "" } = {}) {
+  const rawH = String(coverPathH || "").trim();
+  const rawV = String(coverPath || "").trim();
+  const source = rawH || rawV;
+  const sourceKind = rawH ? "coverPathH" : rawV ? "coverPath" : "";
+  if (!source) {
+    return {
+      ok: false,
+      coverPath: "",
+      generated: false,
+      sourceKind: "",
+      reason: "未提供封面",
+    };
+  }
+  let gen = null;
+  try {
+    if (typeof coverCompat.resolveBlbl16x9Cover === "function") {
+      gen = await coverCompat.resolveBlbl16x9Cover({
+        coverPath: rawV,
+        coverPathH: rawH,
+      });
+    }
+  } catch (e) {
+    gen = { ok: false, reason: (e && e.message) || String(e) };
+  }
+  if (gen && gen.ok && gen.coverPath && fs.existsSync(gen.coverPath)) {
+    return {
+      ok: true,
+      coverPath: gen.coverPath,
+      generated: true,
+      sourceKind: gen.sourceKind || sourceKind,
+    };
+  }
+  try {
+    if (fs.existsSync(source) && fs.statSync(source).isFile()) {
+      console.warn(
+        `[bjh][cover] 16:9 生成未成功，回退上传原图: ${
+          (gen && gen.reason) || "无生成结果"
+        }`
+      );
+      return {
+        ok: true,
+        coverPath: source,
+        generated: false,
+        sourceKind,
+        reason: (gen && gen.reason) || "",
+      };
+    }
+  } catch (e) {
+    /* 原图也读不到，下面统一当生成失败 */
+  }
+  return {
+    ok: false,
+    coverPath: "",
+    generated: false,
+    sourceKind,
+    reason: (gen && gen.reason) || `封面文件不存在: ${source}`,
+  };
+}
+
+function readBjhProvidedCover(data) {
+  const from = (obj, key) => String((obj && obj[key]) || "").trim();
+  return {
+    coverPath:
+      from(data && data.data, "coverPath") ||
+      from(data && data.publishOptions, "coverPath"),
+    coverPathH:
+      from(data && data.data, "coverPathH") ||
+      from(data && data.publishOptions, "coverPathH"),
+  };
+}
+
+/**
+ * 有 coverPathH 或 coverPath：生成 1920×1080，上传到第 1 个 cover-container 的
+ * input[name=media]，等封面对话框，点「确定」，再等横版封面落成。
+ * 任一步失败抛「阶段=…」，不点发布、不带 noRetry。
+ */
+export async function setBjhCustomCover(page, paths, options) {
+  const coverPath = String((paths && paths.coverPath) || "").trim();
+  const coverPathH = String((paths && paths.coverPathH) || "").trim();
+  const readyTimeoutMs =
+    options && options.readyTimeoutMs != null
+      ? options.readyTimeoutMs
+      : BJH_CUSTOM_COVER_READY_TIMEOUT_MS;
+  const intervalMs =
+    options && options.intervalMs != null ? options.intervalMs : 500;
+  let stage = "生成封面";
+  try {
+    const resolved = await resolveBjh16x9CoverFile({ coverPath, coverPathH });
+    if (!resolved.ok || !resolved.coverPath) {
+      throw new Error(resolved.reason || "生成 16:9 封面失败");
+    }
+    const uploadPath = path.resolve(resolved.coverPath);
+    console.log(
+      `[bjh][cover] 上传自定义封面 source=${resolved.sourceKind} generated=${!!resolved.generated} file=${uploadPath}`
+    );
+
+    stage = "上传封面";
+    const inputs = await page.$$(BJH_COVER_SELECTORS.horizontalCoverInputSelector);
+    const input = inputs && inputs[0];
+    if (!input || typeof input.uploadFile !== "function") {
+      throw new Error("未找到横版封面 input[name=media]");
+    }
+    await input.uploadFile(uploadPath);
+
+    stage = "等待封面对话框";
+    await page.waitForSelector(BJH_COVER_SELECTORS.modalSelector, {
+      visible: true,
+      timeout: BJH_COVER_MODAL_APPEAR_MS,
+    });
+
+    stage = "确认封面";
+    const clickFn = buildBjhPageFn(
+      clickBjhCoverModalConfirm.toString(),
+      "return fn(document, cfg);"
+    );
+    const clickDeadline = Date.now() + 3000;
+    let clicked = null;
+    while (true) {
+      clicked = await page.evaluate(clickFn, BJH_COVER_SELECTORS);
+      if (clicked && clicked.clicked) break;
+      if (Date.now() >= clickDeadline) break;
+      await page.waitForTimeout(200);
+    }
+    if (!clicked || !clicked.clicked) {
+      throw new Error("封面对话框里没有文字为「确定」的按钮");
+    }
+    console.log(
+      `[bjh][cover] 已点封面对话框「确定」 primary=${!!clicked.primary}`
+    );
+
+    stage = "封面对话框关闭";
+    await page.waitForSelector(BJH_COVER_SELECTORS.modalSelector, {
+      hidden: true,
+      timeout: BJH_COVER_MODAL_GONE_MS,
+    });
+
+    stage = "横版封面落成";
+    return await waitForBjhHorizontalCover(page, {
+      timeoutMs: readyTimeoutMs,
+      intervalMs,
+      createError: () => createBjhCustomCoverFailedError(stage),
+    });
+  } catch (e) {
+    if (e && e.bjhCoverNotReady) throw e;
+    console.warn(
+      `[bjh][cover] 自定义封面失败 阶段=${stage}: ${(e && e.message) || e}`
+    );
+    throw createBjhCustomCoverFailedError(stage);
+  }
+}
+
+/**
+ * 发布/存草稿前设置封面。有自定义图走上传；没有则点智能推荐。
+ * 失败不点提交按钮。
+ */
+export async function ensureBjhCoverBeforeSubmit(page, data) {
+  const provided = readBjhProvidedCover(data);
+  if (provided.coverPath || provided.coverPathH) {
+    console.log(
+      `[bjh][cover] 使用自定义封面 coverPathH=${provided.coverPathH ? "yes" : "no"} coverPath=${
+        provided.coverPath ? "yes" : "no"
+      }`
+    );
+    return setBjhCustomCover(page, provided);
+  }
+  return waitForBjhSmartRecommendCover(page);
 }
 
 export default async function (page, data, window, event) {
@@ -1403,17 +1880,23 @@ export default async function (page, data, window, event) {
     const cx = box.x + (isDraftMode ? 500 : 700);
     const cy = box.y + 30;
 
-    // 点击前先等 #cover-tabs-container 下的 .cheetah-progress-inner 消失，
-    // 有则表示视频仍在上传中，等待最长 5 分钟。
+    // 点击前先等视频缩略图区的进度条消失，有则表示视频仍在上传中，等待最长 5 分钟。
+    // 2026-12-01 真机校准：#cover-tabs-container 是视频缩略图，不是封面。封面看 .form-cover。
+    const videoThumbSel = BJH_COVER_SELECTORS.videoThumbContainerSelector;
+    const progressSel = BJH_COVER_SELECTORS.progressSelector;
     console.log(
-      "[bjh] 检查视频是否仍在上传（#cover-tabs-container .cheetah-progress-inner）..."
+      `[bjh] 检查视频是否仍在上传（${videoThumbSel} ${progressSel}）...`
     );
     await pollPageUntil(
       page,
       "(function(){" +
-        "var container = document.querySelector('#cover-tabs-container');" +
+        "var container = document.querySelector(" +
+        JSON.stringify(videoThumbSel) +
+        ");" +
         "if (!container) return true;" +
-        "return !container.querySelector('.cheetah-progress-inner');" +
+        "return !container.querySelector(" +
+        JSON.stringify(progressSel) +
+        ");" +
         "})()",
       5 * 60 * 1000,
       2000,
@@ -1421,10 +1904,10 @@ export default async function (page, data, window, event) {
     ).catch((e) =>
       console.warn("[bjh] 进度条等待超时，强行继续:", e?.message || e)
     );
-    console.log("[bjh] 视频上传进度条已消失，检查横版封面是否就绪");
-    // 封面未生成就不点发布/存草稿。这里抛普通 Error（bjhCoverNotReady），不打 noRetry：
+    console.log("[bjh] 视频上传进度条已消失，开始设置封面");
+    // 封面未就绪就不点发布/存草稿。这里抛普通 Error（bjhCoverNotReady），不打 noRetry：
     // 尚未点击，外层可按现有规则重试。与下面 bjhClickDispatched=true 之后的宁漏勿重区分开。
-    await waitForBjhHorizontalCover(page);
+    await ensureBjhCoverBeforeSubmit(page, data);
 
     // 2026-11-22 线上事故：成功提示图标不是 info-circle 时被当失败，循环连点「发布」，
     // 同一视频被发了 5 次。规则（宁漏勿重）：发布与存草稿都只点一次，点过之后任何失败
