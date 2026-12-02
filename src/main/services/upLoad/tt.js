@@ -105,6 +105,8 @@ const {
   getToutiaoCoverTriggerSelector,
   getToutiaoPosterDialogSelector,
   isToutiaoUploadReady,
+  isToutiaoUploadFailed,
+  createToutiaoUploadFailedError,
   createToutiaoUploadStillProcessingError,
   truncateToutiaoUploadCardHtml,
   shouldClickToutiaoCoverClip,
@@ -654,8 +656,27 @@ async function readToutiaoUploadCards(page) {
     .catch(() => []);
 }
 
-async function waitForToutiaoUploadProgressComplete(page) {
+// 「继续上传」真机点了无效（2026-12-02），失败时改为向卡片里的 file input 重新 uploadFile。
+async function reuploadToutiaoVideo(page, filePath) {
+  const handle =
+    (await page.$('.video-upload-status input[type="file"]')) ||
+    (await page.$(
+      '.byte-upload input[type="file"], .video-form input[type="file"], .upload-container input[type="file"]'
+    ));
+  if (!handle) throw new Error("未找到头条重传 input");
+  await handle.uploadFile(path.resolve(filePath));
+}
+
+const TOUTIAO_MAX_REUPLOADS = 2;
+const TOUTIAO_REUPLOAD_GRACE_MS = 10 * 1000;
+
+async function waitForToutiaoUploadProgressComplete(
+  page,
+  { filePath, maxReuploads = TOUTIAO_MAX_REUPLOADS } = {}
+) {
   const deadline = Date.now() + WAIT_UPLOAD_PROCESSING_MS;
+  let reuploads = 0;
+  let lastReuploadAt = 0;
   let lastLogValue = "";
   let lastLogAt = 0;
   let missingProgressCount = 0;
@@ -709,6 +730,30 @@ async function waitForToutiaoUploadProgressComplete(page) {
       throw err;
     }
 
+    if (
+      progresses.some((progress) => isToutiaoUploadFailed(progress)) &&
+      Date.now() - lastReuploadAt >= TOUTIAO_REUPLOAD_GRACE_MS
+    ) {
+      for (const html of cardHtmls.length ? cardHtmls : [""]) {
+        console.warn(
+          `[tt] 头条上传失败（已重传 ${reuploads}/${maxReuploads}）。上传卡片 outerHTML=${html}`
+        );
+      }
+      if (!filePath || reuploads >= maxReuploads) {
+        throw createToutiaoUploadFailedError(`已页内重传 ${reuploads} 次`);
+      }
+      reuploads += 1;
+      lastReuploadAt = Date.now();
+      console.log(`[tt] 头条页内重传第 ${reuploads}/${maxReuploads} 次`);
+      try {
+        await reuploadToutiaoVideo(page, filePath);
+      } catch (e) {
+        console.warn("[tt] 头条页内重传失败:", e?.message || e);
+      }
+      await page.waitForTimeout(3000);
+      continue;
+    }
+
     if (progresses.some((progress) => isToutiaoUploadReady(progress))) {
       return;
     }
@@ -723,6 +768,20 @@ async function waitForToutiaoUploadProgressComplete(page) {
     );
   }
   throw createToutiaoUploadStillProcessingError();
+}
+
+// 红线：点发布/存草稿前再看一次上传卡片，失败态或仍在上传绝不点击（还没点，外层可照常重试）。
+async function assertToutiaoUploadStillReady(page) {
+  const progresses = await readToutiaoUploadCards(page);
+  if (progresses.some((progress) => isToutiaoUploadFailed(progress))) {
+    throw createToutiaoUploadFailedError("点击前复核发现上传失败");
+  }
+  if (
+    progresses.length &&
+    !progresses.some((progress) => isToutiaoUploadReady(progress))
+  ) {
+    throw createToutiaoUploadStillProcessingError();
+  }
 }
 
 async function openToutiaoCoverDialog(page) {
@@ -827,7 +886,7 @@ export default async function (page, data, window, event) {
   try {
     publishStage = "等待上传进度完成";
     console.log("等待头条上传完成（进度 100% 且不再显示上传中/处理中/转码中）");
-    await waitForToutiaoUploadProgressComplete(page);
+    await waitForToutiaoUploadProgressComplete(page, { filePath: data.filePath });
 
     // 上传完成后再检测横屏（新版只有横屏才会出现「存草稿」按钮）；
     // 不再依赖旧版那个误中作品声明的 nth-child(5) selector。
@@ -870,6 +929,8 @@ export default async function (page, data, window, event) {
       throw createToutiaoDraftAbortError();
     }
     const shouldSaveDraft = submitAction === "draft";
+    publishStage = "点击前复核上传状态";
+    await assertToutiaoUploadStillReady(page);
     if (shouldSaveDraft) {
       publishStage = "点击保存草稿";
       await clickToutiaoFooterAction(page, { draft: true });

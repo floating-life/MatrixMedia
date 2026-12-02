@@ -179,7 +179,47 @@ function testSubmitAction() {
   console.log("✓ 要草稿但没有存草稿按钮时中止；四种提交动作都覆盖");
 }
 
+function testUploadFailed() {
+  const redFull = {
+    width: "100%",
+    style: "background-color: rgb(248, 89, 89); width: 100%;",
+    statusText: "上传失败 济公J08.mp4 继续上传 重新上传 删除",
+  };
+  const redZero = {
+    width: "0%",
+    style: "background-color: rgb(248, 89, 89); width: 0%;",
+    statusText: "上传失败 buffett-ai_1080p_v2.mp4 继续上传 修改视频 删除",
+  };
+  assert.strictEqual(ready(redFull), false, "满宽红条+上传失败不能当完成");
+  assert.strictEqual(mode.isToutiaoUploadFailed(redFull), true);
+  assert.strictEqual(ready(redZero), false);
+  assert.strictEqual(mode.isToutiaoUploadFailed(redZero), true);
+  assert.strictEqual(
+    ready({ width: "100%", statusText: "上传失败 上传成功" }),
+    false,
+    "失败标记优先于完成标记"
+  );
+  assert.strictEqual(mode.isToutiaoUploadFailed({ statusText: "上传成功" }), false);
+  assert.strictEqual(ready({ width: "100%", statusText: "上传成功" }), true);
+  assert.strictEqual(mode.isToutiaoUploadFailed({}), false);
+  const err = mode.createToutiaoUploadFailedError("已页内重传 2 次");
+  assert.strictEqual(err.name, "ToutiaoUploadFailedError");
+  assert.ok(err.message.includes("头条上传失败"));
+  assert.ok(!err.noRetry, "还没点发布，失败错误不打 noRetry");
+
+  const ttSrc = fs.readFileSync(
+    path.join(root, "src/main/services/upLoad/tt.js"),
+    "utf8"
+  );
+  assert.ok(ttSrc.includes("waitForToutiaoUploadProgressComplete(page, { filePath: data.filePath })"));
+  const guardAt = ttSrc.indexOf("await assertToutiaoUploadStillReady(page)");
+  const clickAt = ttSrc.indexOf("await clickToutiaoFooterAction");
+  assert.ok(guardAt > 0 && clickAt > guardAt, "点击发布/存草稿前必须复核上传状态");
+  console.log("✓ 上传失败（满宽或 0%）不当完成；失败优先；点击前复核");
+}
+
 testBusyAt100();
+testUploadFailed();
 testDoneCopy();
 testLegacyProgressOnly();
 testTimeoutAllowsRetry();

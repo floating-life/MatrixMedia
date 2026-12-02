@@ -95,6 +95,14 @@ const TOUTIAO_UPLOAD_DONE_MARKERS = [
   "上传完毕",
 ];
 
+/**
+ * 上传卡片出现这些文案即为失败（真机 2026-12-02：「上传失败 … 继续上传 / 修改视频 / 删除」，
+ * 红条可能满宽也可能 0%）。失败优先于完成文案与进度 100%，绝不能当完成去点发布。
+ */
+const TOUTIAO_UPLOAD_FAILED_MARKERS = ["上传失败"];
+
+const TOUTIAO_UPLOAD_FAILED_MESSAGE = "头条上传失败（已页内重传仍失败），未点击发布，可安全重发";
+
 const TOUTIAO_UPLOAD_STILL_PROCESSING_MESSAGE =
   "头条视频仍在处理（上传中），未点击发布，可安全重发";
 
@@ -119,9 +127,16 @@ function toutiaoStatusHasMarker(text, markers) {
  * @param {string} [snapshot.statusText] 上传卡片 innerText
  * @param {object} [snapshot.progress] 进度条度量；省略时读取 snapshot 自身的 width/style 等字段
  */
+function isToutiaoUploadFailed(snapshot) {
+  const record = snapshot && typeof snapshot === "object" ? snapshot : {};
+  return toutiaoStatusHasMarker(record.statusText, TOUTIAO_UPLOAD_FAILED_MARKERS);
+}
+
 function isToutiaoUploadReady(snapshot) {
   const record = snapshot && typeof snapshot === "object" ? snapshot : {};
   const statusText = record.statusText;
+  // 失败态一律未完成，优先于完成文案与进度 100%（满宽红条也是失败）。
+  if (isToutiaoUploadFailed(record)) return false;
   // 仍在转圈/处理时一律未完成，即使进度已经是 100%。
   if (toutiaoStatusHasMarker(statusText, TOUTIAO_UPLOAD_BUSY_MARKERS)) {
     return false;
@@ -144,6 +159,15 @@ function createToutiaoUploadStillProcessingError() {
   return err;
 }
 
+/** 上传失败且页内重传用尽。还没点发布，不打 noRetry，交外层现有重试规则。 */
+function createToutiaoUploadFailedError(detail = "") {
+  const err = new Error(
+    detail ? `${TOUTIAO_UPLOAD_FAILED_MESSAGE}：${detail}` : TOUTIAO_UPLOAD_FAILED_MESSAGE
+  );
+  err.name = "ToutiaoUploadFailedError";
+  return err;
+}
+
 function truncateToutiaoUploadCardHtml(html, limit = TOUTIAO_UPLOAD_CARD_HTML_LIMIT) {
   const text = String(html == null ? "" : html);
   const max = Number(limit) > 0 ? Number(limit) : TOUTIAO_UPLOAD_CARD_HTML_LIMIT;
@@ -162,6 +186,9 @@ module.exports = {
   createToutiaoUploadStillProcessingError,
   isToutiaoProgressComplete,
   isToutiaoUploadReady,
+  isToutiaoUploadFailed,
+  createToutiaoUploadFailedError,
+  TOUTIAO_UPLOAD_FAILED_MESSAGE,
   truncateToutiaoUploadCardHtml,
   TOUTIAO_UPLOAD_STILL_PROCESSING_MESSAGE,
   shouldRetryToutiaoProgressMissing,
