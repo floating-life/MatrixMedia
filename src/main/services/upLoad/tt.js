@@ -660,9 +660,7 @@ async function readToutiaoUploadCards(page) {
 async function reuploadToutiaoVideo(page, filePath) {
   const handle =
     (await page.$('.video-upload-status input[type="file"]')) ||
-    (await page.$(
-      '.byte-upload input[type="file"], .video-form input[type="file"], .upload-container input[type="file"]'
-    ));
+    (await page.$('.byte-upload input[type="file"]'));
   if (!handle) throw new Error("未找到头条重传 input");
   await handle.uploadFile(path.resolve(filePath));
 }
@@ -730,8 +728,14 @@ async function waitForToutiaoUploadProgressComplete(
       throw err;
     }
 
+    if (progresses.some((progress) => isToutiaoUploadReady(progress))) {
+      return;
+    }
+
+    // 只有全部卡片都是失败态才处理：重传后旧失败卡片若残留，新卡片在上传中/已完成都不算失败。
     if (
-      progresses.some((progress) => isToutiaoUploadFailed(progress)) &&
+      progresses.length > 0 &&
+      progresses.every((progress) => isToutiaoUploadFailed(progress)) &&
       Date.now() - lastReuploadAt >= TOUTIAO_REUPLOAD_GRACE_MS
     ) {
       for (const html of cardHtmls.length ? cardHtmls : [""]) {
@@ -754,10 +758,6 @@ async function waitForToutiaoUploadProgressComplete(
       continue;
     }
 
-    if (progresses.some((progress) => isToutiaoUploadReady(progress))) {
-      return;
-    }
-
     await page.waitForTimeout(1000);
   }
 
@@ -773,15 +773,12 @@ async function waitForToutiaoUploadProgressComplete(
 // 红线：点发布/存草稿前再看一次上传卡片，失败态或仍在上传绝不点击（还没点，外层可照常重试）。
 async function assertToutiaoUploadStillReady(page) {
   const progresses = await readToutiaoUploadCards(page);
-  if (progresses.some((progress) => isToutiaoUploadFailed(progress))) {
+  if (!progresses.length) return;
+  if (progresses.some((progress) => isToutiaoUploadReady(progress))) return;
+  if (progresses.every((progress) => isToutiaoUploadFailed(progress))) {
     throw createToutiaoUploadFailedError("点击前复核发现上传失败");
   }
-  if (
-    progresses.length &&
-    !progresses.some((progress) => isToutiaoUploadReady(progress))
-  ) {
-    throw createToutiaoUploadStillProcessingError();
-  }
+  throw createToutiaoUploadStillProcessingError();
 }
 
 async function openToutiaoCoverDialog(page) {
