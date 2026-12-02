@@ -520,6 +520,7 @@ async function testSetCustomCoverAndSmartWait() {
   assert.strictEqual(resolvedV.ok, true);
   assert.strictEqual(resolvedV.sourceKind, "coverPath");
 
+  const btnStuckRef = {};
   const hImg = el("img", { src: "", w: 221, h: 130 });
   const modal = el("div", { class: "cheetah-modal-wrap", w: 0, h: 0 });
   const confirmBtn = el("button", {
@@ -530,7 +531,7 @@ async function testSetCustomCoverAndSmartWait() {
       hImg.attrs.src = PICPROXY;
     },
   });
-  modal.append(confirmBtn);
+  modal.append(el("span", { text: "封面截取" }), confirmBtn);
   const form = horizontalForm({ horizontal: [hImg] });
   const doc = el("document", {}, [form, modal]);
   let uploaded = "";
@@ -573,8 +574,25 @@ async function testSetCustomCoverAndSmartWait() {
       }
     },
     async waitForTimeout() {},
+    keyboard: { async press() {} },
+    async waitForFunction(fn, opts = {}) {
+      const deadline = Date.now() + (opts.timeout || 0);
+      while (true) {
+        if (await this.evaluate(fn)) return true;
+        if (Date.now() >= deadline) throw new Error("timeout waitForFunction");
+        await new Promise((r) => setTimeout(r, 10));
+      }
+    },
     mouse: {
-      async click() {
+      // 真实点击按坐标命中封面弹窗「确定」；命中不到才记为误点（如发布按钮）。
+      async click(x, y) {
+        for (const btn of [confirmBtn, btnStuckRef.btn].filter(Boolean)) {
+          const r = btn.getBoundingClientRect();
+          if (x === r.x + r.width / 2 && y === r.y + r.height / 2) {
+            btn.click();
+            return;
+          }
+        }
         publishClicks += 1;
       },
     },
@@ -600,7 +618,9 @@ async function testSetCustomCoverAndSmartWait() {
       modalStuck.rect = { ...modalStuck.rect, width: 0, height: 0 };
     },
   });
-  modalStuck.append(btnStuck);
+  btnStuck.rect = { x: 300, y: 300, left: 300, top: 300, width: 80, height: 30 };
+  btnStuckRef.btn = btnStuck;
+  modalStuck.append(el("span", { text: "封面截取" }), btnStuck);
   const stuckDoc = el("document", {}, [
     horizontalForm({ horizontal: [hImgStuck] }),
     modalStuck,

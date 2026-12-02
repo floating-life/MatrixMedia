@@ -1632,7 +1632,7 @@ function isBjhCoverModalOpen() {
     const r = w.getBoundingClientRect();
     const st = getComputedStyle(w);
     if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") return false;
-    return /封面截取/.test(w.innerText || "");
+    return /封面截取/.test(w.innerText || w.textContent || "");
   });
 }
 function isBjhCoverModalOpenNegated() {
@@ -1641,14 +1641,14 @@ function isBjhCoverModalOpenNegated() {
     const r = w.getBoundingClientRect();
     const st = getComputedStyle(w);
     if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") return false;
-    return /封面截取/.test(w.innerText || "");
+    return /封面截取/.test(w.innerText || w.textContent || "");
   });
 }
 function locateBjhCoverModalConfirm() {
   const wraps = [...document.querySelectorAll(".cheetah-modal-wrap")].filter((w) => {
     const r = w.getBoundingClientRect();
     const st = getComputedStyle(w);
-    return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || "");
+    return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || w.textContent || "");
   });
   const wrap = wraps[wraps.length - 1];
   if (!wrap) return { ok: false, reason: "no-cover-modal" };
@@ -1657,7 +1657,7 @@ function locateBjhCoverModalConfirm() {
   );
   if (!btn) return { ok: false, reason: "no-confirm" };
   if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return { ok: false, reason: "disabled" };
-  btn.scrollIntoView({ block: "center" });
+  if (typeof btn.scrollIntoView === "function") btn.scrollIntoView({ block: "center" });
   const r = btn.getBoundingClientRect();
   return { ok: true, x: r.x + r.width / 2, y: r.y + r.height / 2 };
 }
@@ -1682,7 +1682,7 @@ async function dismissBjhSuggestionInModal(page) {
       const wrap = [...document.querySelectorAll(".cheetah-modal-wrap")].filter((w) => {
         const r = w.getBoundingClientRect();
         const st = getComputedStyle(w);
-        return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || "");
+        return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || w.textContent || "");
       }).pop();
       const title = wrap && [...wrap.querySelectorAll("*")].find((n) => n.children.length === 0 && /^封面截取$/.test((n.textContent || "").trim()));
       if (!title) return null;
