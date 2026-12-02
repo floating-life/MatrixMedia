@@ -1625,6 +1625,73 @@ function readBjhProvidedCover(data) {
   };
 }
 
+// —— 封面弹窗辅助（在页面里执行，函数需自包含）——
+function isBjhCoverModalOpen() {
+  const wraps = [...document.querySelectorAll(".cheetah-modal-wrap")];
+  return wraps.some((w) => {
+    const r = w.getBoundingClientRect();
+    const st = getComputedStyle(w);
+    if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") return false;
+    return /封面截取/.test(w.innerText || "");
+  });
+}
+function isBjhCoverModalOpenNegated() {
+  const wraps = [...document.querySelectorAll(".cheetah-modal-wrap")];
+  return !wraps.some((w) => {
+    const r = w.getBoundingClientRect();
+    const st = getComputedStyle(w);
+    if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") return false;
+    return /封面截取/.test(w.innerText || "");
+  });
+}
+function locateBjhCoverModalConfirm() {
+  const wraps = [...document.querySelectorAll(".cheetah-modal-wrap")].filter((w) => {
+    const r = w.getBoundingClientRect();
+    const st = getComputedStyle(w);
+    return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || "");
+  });
+  const wrap = wraps[wraps.length - 1];
+  if (!wrap) return { ok: false, reason: "no-cover-modal" };
+  const btn = [...wrap.querySelectorAll("button")].find(
+    (b) => String(b.innerText || b.textContent || "").replace(/\s+/g, "") === "确定"
+  );
+  if (!btn) return { ok: false, reason: "no-confirm" };
+  if (btn.disabled || btn.getAttribute("aria-disabled") === "true") return { ok: false, reason: "disabled" };
+  btn.scrollIntoView({ block: "center" });
+  const r = btn.getBoundingClientRect();
+  return { ok: true, x: r.x + r.width / 2, y: r.y + r.height / 2 };
+}
+async function dismissBjhFloatingPopups(page) {
+  try {
+    await page.evaluate(() => {
+      const el = document.activeElement;
+      if (el && el !== document.body && typeof el.blur === "function") el.blur();
+    });
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(300);
+  } catch (e) {
+    console.log("[bjh][cover] 收起浮层失败（忽略）:", (e && e.message) || e);
+  }
+}
+// 弹窗已开时不能按 Esc（会关掉封面弹窗），只让焦点离开输入框，并点弹窗标题区收起联想下拉。
+async function dismissBjhSuggestionInModal(page) {
+  try {
+    const pt = await page.evaluate(() => {
+      const el = document.activeElement;
+      if (el && el !== document.body && typeof el.blur === "function") el.blur();
+      const wrap = [...document.querySelectorAll(".cheetah-modal-wrap")].find((w) => /封面截取/.test(w.innerText || ""));
+      const title = wrap && [...wrap.querySelectorAll("*")].find((n) => n.children.length === 0 && /^封面截取$/.test((n.textContent || "").trim()));
+      if (!title) return null;
+      const r = title.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+    });
+    if (pt) await page.mouse.click(pt.x, pt.y);
+    await page.waitForTimeout(300);
+  } catch (e) {
+    console.log("[bjh][cover] 收起弹窗内浮层失败（忽略）:", (e && e.message) || e);
+  }
+}
+
 /**
  * 有 coverPathH 或 coverPath：生成 1920×1080，上传到第 1 个 cover-container 的
  * input[name=media]，等封面对话框，点「确定」，再等横版封面落成。
@@ -1651,6 +1718,9 @@ export async function setBjhCustomCover(page, paths, options) {
     );
 
     stage = "上传封面";
+    // 真机 2026-12-02：简介里的话题联想下拉（# 善有善报 # …）浮在封面弹窗上，
+    // 「确定」点了弹窗不关。先让输入框失焦、按 Esc 收起下拉（此时还没有弹窗）。
+    await dismissBjhFloatingPopups(page);
     const inputs = await page.$$(BJH_COVER_SELECTORS.horizontalCoverInputSelector);
     const input = inputs && inputs[0];
     if (!input || typeof input.uploadFile !== "function") {
@@ -1669,26 +1739,43 @@ export async function setBjhCustomCover(page, paths, options) {
       clickBjhCoverModalConfirm.toString(),
       "return fn(document, cfg);"
     );
-    const clickDeadline = Date.now() + 3000;
-    let clicked = null;
-    while (true) {
-      clicked = await page.evaluate(clickFn, BJH_COVER_SELECTORS);
-      if (clicked && clicked.clicked) break;
-      if (Date.now() >= clickDeadline) break;
-      await page.waitForTimeout(200);
+    // 只认含「封面截取」的弹窗；点「确定」用真实鼠标，弹窗没关就收起浮层再点，最多 4 次。
+    let clickedOnce = false;
+    let closed = false;
+    for (let attempt = 1; attempt <= 4 && !closed; attempt++) {
+      await page.waitForTimeout(attempt === 1 ? 800 : 1500);
+      if (attempt > 1) await dismissBjhSuggestionInModal(page);
+      const target = await page.evaluate(locateBjhCoverModalConfirm);
+      if (target && target.ok) {
+        clickedOnce = true;
+        await page.mouse.click(target.x, target.y);
+        console.log(`[bjh][cover] 第 ${attempt} 次真实点击封面弹窗「确定」`);
+      } else {
+        const clicked = await page.evaluate(clickFn, BJH_COVER_SELECTORS);
+        if (clicked && clicked.clicked) clickedOnce = true;
+        console.log(
+          `[bjh][cover] 第 ${attempt} 次按文本点击「确定」 定位=${target && target.reason} clicked=${!!(clicked && clicked.clicked)}`
+        );
+      }
+      const gone = Date.now() + 2500;
+      while (Date.now() < gone) {
+        if (!(await page.evaluate(isBjhCoverModalOpen))) {
+          closed = true;
+          break;
+        }
+        await page.waitForTimeout(250);
+      }
     }
-    if (!clicked || !clicked.clicked) {
+    if (!clickedOnce) {
       throw new Error("封面对话框里没有文字为「确定」的按钮");
     }
-    console.log(
-      `[bjh][cover] 已点封面对话框「确定」 primary=${!!clicked.primary}`
-    );
 
     stage = "封面对话框关闭";
-    await page.waitForSelector(BJH_COVER_SELECTORS.modalSelector, {
-      hidden: true,
-      timeout: BJH_COVER_MODAL_GONE_MS,
-    });
+    if (!closed) {
+      await page.waitForFunction(isBjhCoverModalOpenNegated, {
+        timeout: BJH_COVER_MODAL_GONE_MS,
+      });
+    }
 
     stage = "横版封面落成";
     return await waitForBjhHorizontalCover(page, {
