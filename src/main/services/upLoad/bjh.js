@@ -1679,10 +1679,15 @@ async function dismissBjhSuggestionInModal(page) {
     const pt = await page.evaluate(() => {
       const el = document.activeElement;
       if (el && el !== document.body && typeof el.blur === "function") el.blur();
-      const wrap = [...document.querySelectorAll(".cheetah-modal-wrap")].find((w) => /封面截取/.test(w.innerText || ""));
+      const wrap = [...document.querySelectorAll(".cheetah-modal-wrap")].filter((w) => {
+        const r = w.getBoundingClientRect();
+        const st = getComputedStyle(w);
+        return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || "");
+      }).pop();
       const title = wrap && [...wrap.querySelectorAll("*")].find((n) => n.children.length === 0 && /^封面截取$/.test((n.textContent || "").trim()));
       if (!title) return null;
       const r = title.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
       return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
     });
     if (pt) await page.mouse.click(pt.x, pt.y);
@@ -1750,12 +1755,16 @@ export async function setBjhCustomCover(page, paths, options) {
         clickedOnce = true;
         await page.mouse.click(target.x, target.y);
         console.log(`[bjh][cover] 第 ${attempt} 次真实点击封面弹窗「确定」`);
-      } else {
+      } else if (target && target.reason === "no-confirm") {
+        // 封面弹窗在但按钮文本没对上：退回旧的按文本点击（只在确有封面弹窗时）。
         const clicked = await page.evaluate(clickFn, BJH_COVER_SELECTORS);
         if (clicked && clicked.clicked) clickedOnce = true;
         console.log(
           `[bjh][cover] 第 ${attempt} 次按文本点击「确定」 定位=${target && target.reason} clicked=${!!(clicked && clicked.clicked)}`
         );
+      } else {
+        // 没有可见封面弹窗或「确定」禁用：不点任何其它弹窗，等下一轮。
+        console.log(`[bjh][cover] 第 ${attempt} 次未点击 定位=${target && target.reason}`);
       }
       const gone = Date.now() + 2500;
       while (Date.now() < gone) {
