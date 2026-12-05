@@ -53,6 +53,7 @@ import {
   isDySyncToutiaoEnabled,
   checkDySyncToutiaoConflict,
 } from "../cli/parsePublishArgs.js";
+import { emitActivityEvent } from "./activityEvents.js";
 
 export {
   DY_SYNC_TOUTIAO_CONFLICT_MESSAGE,
@@ -126,12 +127,17 @@ function resolveCoverPath(v) {
 }
 
 /**
- * 提前校验横版封面文件（4:3，抖音/视频号生效）：存在性 + 视频号 jpg/png 格式校验。
+ * 提前校验横版封面文件（4:3，抖音/视频号/B站/百家号生效）：存在性 + 视频号 jpg/png 格式校验。
  */
 function resolveCoverPathH(v) {
-  const raw = v && (v.coverPathH || v.coverH);
-  if (!raw) return { ok: true, coverPathH: "" };
-  const coverPathH = path.resolve(raw);
+  const raw =
+    v &&
+    (v.horizontalCover ||
+      v.horizontalCoverPath ||
+      v.coverPathH ||
+      v.coverH);
+  if (!raw || String(raw).trim() === "") return { ok: true, coverPathH: "" };
+  const coverPathH = path.resolve(String(raw).trim());
   if (!fs.existsSync(coverPathH) || !fs.statSync(coverPathH).isFile()) {
     return { ok: false, message: `横版封面文件不存在: ${coverPathH}` };
   }
@@ -241,6 +247,7 @@ export async function runSingleFilePublish(
     return { exitCode: 2, status: "failed", message: coverH.message };
   }
   const coverPathH = coverH.coverPathH;
+  const horizontalCoverPath = coverPathH;
 
   let cleanupDownload = null;
   let resolvedFile = sourceFile;
@@ -276,6 +283,7 @@ export async function runSingleFilePublish(
         bookName,
         coverPath,
         coverPathH,
+        horizontalCoverPath,
         ruleAdjustments,
         ruleAdjustmentsSummary,
         platformRulesApplied,
@@ -300,6 +308,7 @@ async function runSingleFilePublishInner(
     bookName,
     coverPath = "",
     coverPathH = "",
+    horizontalCoverPath = "",
     ruleAdjustments = [],
     ruleAdjustmentsSummary = "",
     platformRulesApplied = null,
@@ -417,8 +426,10 @@ async function runSingleFilePublishInner(
   } else {
     delete effectivePublishOptions.dySyncToutiao;
   }
-  if (coverPathH) {
-    effectivePublishOptions.coverPathH = coverPathH;
+  const resolvedCoverH = horizontalCoverPath || coverPathH || "";
+  if (resolvedCoverH) {
+    effectivePublishOptions.coverPathH = resolvedCoverH;
+    effectivePublishOptions.horizontalCoverPath = resolvedCoverH;
   }
 
   const ruleAdjustmentsPatch =
@@ -446,7 +457,8 @@ async function runSingleFilePublishInner(
       creativeStatement: normalizeCreativeStatement(finalCreativeStatement),
       ...extrasPatch,
       coverPath,
-      coverPathH,
+      coverPathH: resolvedCoverH,
+      horizontalCoverPath: resolvedCoverH,
       ...(v.platform === "哔哩哔哩" && v.blblCategory
         ? { blblCategory: v.blblCategory }
         : {}),
@@ -494,7 +506,8 @@ async function runSingleFilePublishInner(
     ...(throttleReason ? { throttleReason } : {}),
     ...(activeReservationId ? { throttleReservationId: activeReservationId } : {}),
     coverPath,
-    ...(coverPathH ? { coverPathH } : {}),
+    ...(resolvedCoverH ? { coverPathH: resolvedCoverH } : {}),
+    horizontalCoverPath: resolvedCoverH,
     ...ruleAdjustmentsPatch,
     noDownload: v.noDownload === true,
     filePath:
@@ -665,7 +678,6 @@ async function runSingleFilePublishInner(
           );
         if (found) recordId = found.id;
       }
-
       if (!isDraft) {
         const ledgerRes = activeReservationId
           ? await confirmThrottleReservation(activeReservationId, {
@@ -713,6 +725,20 @@ async function runSingleFilePublishInner(
         isThrottled && throttleReason
           ? `已按发布节流排期至 ${scheduledRecord.scheduledPublishAtText}（${throttleReason}）`
           : "定时发布任务已创建，已写入发布历史";
+      // 活动中心：定时任务创建即入列（不经过 puppeteer 队列，需单独上报）
+      emitActivityEvent({
+        kind: "done",
+        recordId,
+        taskId,
+        pt: v.platform,
+        title: metadata.title || bookName,
+        phone: derivePhoneForRecord(v),
+        status: "scheduled",
+        message:
+          isThrottled && throttleReason
+            ? scheduledMessage
+            : `定时发布任务已创建（${scheduledRecord.scheduledPublishAtText}）`,
+      });
       return {
         exitCode: 0,
         status: "scheduled",
@@ -860,7 +886,31 @@ async function runSingleFilePublishInner(
     return releaseThrottleReservation(activeReservationId).catch(() => {});
   };
 
+  // 活动中心埋点（仅事件上报）：recordId 透传给 puppeteer 任务，
+  // 让主链路回执事件与发布历史记录对齐去重。
+  emitActivityEvent({
+    kind: "started",
+    recordId,
+    taskId,
+    pt: v.platform,
+    title: metadata.title || bookName,
+    phone: derivePhoneForRecord(v),
+    status: effectivePublishMode.publishToDraft ? "drafting" : "publishing",
+    message: recordItem.lastPublishMessage,
+  });
+
   const updateRecord = (status, message, extraFields = {}) => {
+    // 活动中心：记录状态迁移同步上报（与 puppeteerFile 的终态事件按 recordId 去重）
+    emitActivityEvent({
+      kind: "done",
+      recordId,
+      taskId,
+      pt: v.platform,
+      title: metadata.title || bookName,
+      phone: derivePhoneForRecord(v),
+      status,
+      message: message || "",
+    });
     if (!recordId) return;
     try {
       changeData({

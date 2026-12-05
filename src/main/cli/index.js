@@ -594,8 +594,10 @@ async function runBatchDirPublish(v, cfg) {
       coverPath = absCover;
     }
 
-    // 横版封面（4:3）：显式 --cover-h 全局覆盖 xlsx 横版封面列
-    const rawCoverH = String(v.coverPathH || row.coverPathH || "").trim();
+    // 横版封面（4:3）：显式 --horizontal-cover / --cover-h 全局覆盖 xlsx 横版封面列
+    const rawCoverH = String(
+      v.horizontalCover || v.coverPathH || row.coverPathH || ""
+    ).trim();
     let coverPathH = "";
     if (rawCoverH) {
       const absCoverH = path.isAbsolute(rawCoverH)
@@ -683,6 +685,7 @@ async function runBatchDirPublish(v, cfg) {
     const rowPublishOptions = { ...(v.publishOptions || {}) };
     if (coverPathH) {
       rowPublishOptions.coverPathH = coverPathH;
+      rowPublishOptions.horizontalCoverPath = coverPathH;
     }
     // xlsx「B站分区」优先于 CLI --blbl-category（后者已在 v.publishOptions 里）
     if (v.platform === "哔哩哔哩") {
@@ -854,6 +857,7 @@ async function runBatchDirPublish(v, cfg) {
       ...(rowReservationId ? { throttleReservationId: rowReservationId } : {}),
       coverPath,
       ...(coverPathH ? { coverPathH } : {}),
+      horizontalCoverPath: coverPathH,
       ...rowRulePatch,
       noDownload: v.noDownload === true,
       filePath: resolvedFile,
@@ -1115,6 +1119,7 @@ async function runBatchDirPublish(v, cfg) {
         ...rowExtrasPatch,
         coverPath,
         coverPathH,
+        horizontalCoverPath: coverPathH,
         ...(rowPublishOptions.blblCategory
           ? { blblCategory: rowPublishOptions.blblCategory }
           : {}),

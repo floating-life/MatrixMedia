@@ -1553,8 +1553,12 @@ export async function waitForBjhSmartRecommendCover(page, options) {
  * 有横封面用 4:3→16:9 模糊补边，只有竖封面用竖图→16:9。
  * 复用 coverCompat 的 1920×1080 生成。生成失败且原图还在时回退原图，不中止到这一步。
  */
-export async function resolveBjh16x9CoverFile({ coverPath = "", coverPathH = "" } = {}) {
-  const rawH = String(coverPathH || "").trim();
+export async function resolveBjh16x9CoverFile({
+  coverPath = "",
+  coverPathH = "",
+  horizontalCoverPath = "",
+} = {}) {
+  const rawH = String(horizontalCoverPath || coverPathH || "").trim();
   const rawV = String(coverPath || "").trim();
   const source = rawH || rawV;
   const sourceKind = rawH ? "coverPathH" : rawV ? "coverPath" : "";
@@ -1620,7 +1624,9 @@ function readBjhProvidedCover(data) {
       from(data && data.data, "coverPath") ||
       from(data && data.publishOptions, "coverPath"),
     coverPathH:
+      from(data && data.data, "horizontalCoverPath") ||
       from(data && data.data, "coverPathH") ||
+      from(data && data.publishOptions, "horizontalCoverPath") ||
       from(data && data.publishOptions, "coverPathH"),
   };
 }
@@ -1704,7 +1710,9 @@ async function dismissBjhSuggestionInModal(page) {
  */
 export async function setBjhCustomCover(page, paths, options) {
   const coverPath = String((paths && paths.coverPath) || "").trim();
-  const coverPathH = String((paths && paths.coverPathH) || "").trim();
+  const coverPathH = String(
+    (paths && (paths.horizontalCoverPath || paths.coverPathH)) || ""
+  ).trim();
   const readyTimeoutMs =
     options && options.readyTimeoutMs != null
       ? options.readyTimeoutMs

@@ -130,6 +130,164 @@ function createSignalPage(urls, full, overlay) {
     assert.strictEqual(payload.message, "上传成功");
   }
 
+  // 2a. 成功信号 + 平台侧核验通过 → publishVerified，不报异常
+  {
+    // S12：抖音成功落地页白名单为作品管理页
+    const page = createPage([
+      "https://creator.douyin.com/creator-micro/content/post/video",
+      "https://creator.douyin.com/creator-micro/content/manage",
+    ]);
+    const event = createEvent();
+    await replyPublishOutcome({
+      page,
+      data: { pt: "抖音", closeWindowAfterPublish: false },
+      window: null,
+      event,
+      urlBefore: "https://creator.douyin.com/creator-micro/content/post/video",
+      waitMs: 0,
+      successMessage: "上传成功",
+      verifyPublishOutcome: async () => ({
+        verified: true,
+        evidence: "作品列表已出现新作品「测试」（id 1）",
+        workUrl: "https://www.douyin.com/video/1",
+      }),
+    });
+    const payload = event.calls[0].payload;
+    assert.strictEqual(payload.status, true);
+    assert.strictEqual(payload.publishAbnormal, undefined);
+    assert.strictEqual(payload.publishVerified, true);
+    assert.strictEqual(payload.publishWorkUrl, "https://www.douyin.com/video/1");
+    assert.strictEqual(payload.message, "上传成功");
+  }
+
+  // 2b. 成功信号 + 平台侧核验未过 → 疑似假成功：发布异常语义（needs_attention，不重试）
+  {
+    const page = createPage([
+      "https://creator.douyin.com/creator-micro/content/post/video",
+      "https://creator.douyin.com/creator-micro/content/manage",
+    ]);
+    const event = createEvent();
+    await replyPublishOutcome({
+      page,
+      data: { pt: "抖音", closeWindowAfterPublish: false },
+      window: null,
+      event,
+      urlBefore: "https://creator.douyin.com/creator-micro/content/post/video",
+      waitMs: 0,
+      successMessage: "上传成功",
+      verifyPublishOutcome: async () => ({
+        verified: false,
+        evidence: "列表最新作品为「旧作」，非本次发布",
+      }),
+    });
+    const payload = event.calls[0].payload;
+    assert.strictEqual(payload.status, true);
+    assert.strictEqual(payload.publishAbnormal, true);
+    assert.strictEqual(payload.outcome, "publish_abnormal");
+    assert.strictEqual(payload.needsAttention, true);
+    assert.ok(payload.message.includes("未核验到新作品"), payload.message);
+    assert.strictEqual(
+      payload.publishVerifyEvidence,
+      "列表最新作品为「旧作」，非本次发布"
+    );
+  }
+
+  // 2c. 成功信号未命中（地址未变化）→ 核验钩子不得被调用
+  {
+    const page = createPage(["https://x.com/publish", "https://x.com/publish"]);
+    const event = createEvent();
+    let hookCalls = 0;
+    await replyPublishOutcome({
+      page,
+      data: { pt: "抖音", closeWindowAfterPublish: false },
+      window: null,
+      event,
+      urlBefore: "https://x.com/publish",
+      waitMs: 0,
+      verifyPublishOutcome: async () => {
+        hookCalls += 1;
+        return { verified: true };
+      },
+    });
+    assert.strictEqual(hookCalls, 0, "成功信号未命中时不应跑平台核验");
+    assert.strictEqual(event.calls[0].payload.publishAbnormal, true);
+  }
+
+  // 2d. 平台侧核验过程抛异常 → 仍走 needs_attention/publish_abnormal，绝不报成功也不触发重试
+  {
+    const page = createPage([
+      "https://cp.kuaishou.com/article/publish/video",
+      "https://cp.kuaishou.com/article/manage/video",
+    ]);
+    const event = createEvent();
+    await replyPublishOutcome({
+      page,
+      data: { pt: "快手", closeWindowAfterPublish: false },
+      window: null,
+      event,
+      urlBefore: "https://cp.kuaishou.com/article/publish/video",
+      waitMs: 0,
+      verifyPublishOutcome: async () => {
+        throw new Error("network timeout");
+      },
+    });
+    const payload = event.calls[0].payload;
+    assert.strictEqual(payload.status, true);
+    assert.strictEqual(payload.publishAbnormal, true);
+    assert.strictEqual(payload.outcome, "publish_abnormal");
+    assert.strictEqual(payload.needsAttention, true);
+    assert.ok(String(payload.publishVerifyEvidence || "").includes("network timeout"));
+  }
+
+  // 2e. 平台侧核验明确返回 failed → 抛错交由上层失败回执（仅明确失败文案才允许重试）
+  {
+    const page = createPage([
+      "https://creator.douyin.com/creator-micro/content/post/video",
+      "https://creator.douyin.com/creator-micro/content/manage",
+    ]);
+    const event = createEvent();
+    await assert.rejects(
+      () =>
+        replyPublishOutcome({
+          page,
+          data: { pt: "抖音", closeWindowAfterPublish: false },
+          window: null,
+          event,
+          urlBefore: "https://creator.douyin.com/creator-micro/content/post/video",
+          waitMs: 0,
+          verifyPublishOutcome: async () => ({
+            verified: false,
+            outcome: "failed",
+            evidence: "平台返回发布失败：内容违规",
+          }),
+        }),
+      /发布失败：平台返回发布失败：内容违规/
+    );
+    assert.strictEqual(event.calls.length, 0);
+  }
+
+  // 2f. 抖音严格白名单：跳到非作品管理页地址不算成功信号，不跑核验直接 abnormal/needs_attention
+  {
+    const page = createPage(["https://x.com/publish", "https://x.com/success"]);
+    const event = createEvent();
+    let hookCalls = 0;
+    await replyPublishOutcome({
+      page,
+      data: { pt: "抖音", closeWindowAfterPublish: false },
+      window: null,
+      event,
+      urlBefore: "https://x.com/publish",
+      waitMs: 0,
+      verifyPublishOutcome: async () => {
+        hookCalls += 1;
+        return { verified: true };
+      },
+    });
+    assert.strictEqual(hookCalls, 0);
+    assert.strictEqual(event.calls[0].payload.publishAbnormal, true);
+    assert.strictEqual(event.calls[0].payload.needsAttention, true);
+  }
+
   // 3. 存草稿无任何信号：不再无条件报成功，标记待人工核对（#42）
   {
     const page = createPage(["https://x.com/publish", "https://x.com/publish"]);
@@ -533,7 +691,9 @@ function createSignalPage(urls, full, overlay) {
       message: "已点击存草稿（抖音网页端无草稿箱，无法核验）",
     });
     assert.strictEqual(unverifiedDraft.savedAsDraft, true);
-    assert.strictEqual(unverifiedDraft.recordStatus, "draft");
+    // 记录状态与已核验草稿区分开：既不计成功（用户不会误以为已存上），
+    // 也不算失败（不触发自动重试，避免重复发布）
+    assert.strictEqual(unverifiedDraft.recordStatus, "draft_unverified");
     assert.strictEqual(unverifiedDraft.exitCode, 0);
     assert.strictEqual(unverifiedDraft.draftUnverified, true);
 

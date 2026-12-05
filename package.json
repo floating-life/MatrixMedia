@@ -1,6 +1,6 @@
 {
   "name": "matrix-video",
-  "version": "0.15.2-fork.1",
+  "version": "0.15.4-fork.1",
   "author": "lhl",
   "description": "自媒体免费开源矩阵工具",
   "license": "GPL-2.0-only",
@@ -30,6 +30,7 @@
     "postinstall": "electron-builder install-app-deps",
     "pushall": "node pushall.js",
     "xz": "node .electron-vue/dev-download-server.js",
+    "test": "node scripts/run-tests.js",
     "test:dev-download-server": "node scripts/test-dev-download-server.js",
     "test:telemetry-preference": "node scripts/test-telemetry-preference.js",
     "test:telemetry-preference-ipc": "node scripts/test-telemetry-preference-ipc.js",

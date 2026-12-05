@@ -148,7 +148,9 @@ export const KNOWN_PUBLISH_VALUE_FLAGS = new Set([
   "--title-by-platform", "--titleByPlatform",
   "--desc-by-platform", "--descByPlatform",
   "--name", "--book-name", "--bt2", "--tags", "--bq", "--publish-at",
-  "--dir", "--config", "--xlsx", "--cover", "--cover-h", "--coverH", "--cover-path-h",
+  "--dir", "--config", "--xlsx", "--cover",
+  "--cover-h", "--coverH", "--cover-path-h",
+  "--horizontal-cover", "--cover-horizontal",
   "--blbl-category",
   "--creative-statement", "--cs",
   "--collection", "--sph-link-type", "--sph-link-value",
@@ -197,6 +199,7 @@ export function parsePublishArgs(subArgv) {
     config: null,
     cover: null,
     coverPathH: null,
+    horizontalCover: null,
     blblCategory: null,
     creativeStatement: null,
     aiChapters: null,
@@ -341,10 +344,17 @@ export function parsePublishArgs(subArgv) {
       if (!v.ok) return v;
       out.cover = v.value;
       i += 1;
-    } else if (a === "--cover-h" || a === "--coverH" || a === "--cover-path-h") {
+    } else if (
+      a === "--cover-h" ||
+      a === "--coverH" ||
+      a === "--cover-path-h" ||
+      a === "--horizontal-cover" ||
+      a === "--cover-horizontal"
+    ) {
       const v = consumeStrictOptionValue(a, i);
       if (!v.ok) return v;
       out.coverPathH = v.value;
+      out.horizontalCover = v.value;
       i += 1;
     } else if (a === "--blbl-category") {
       const v = consumeStrictOptionValue(a, i);
@@ -857,7 +867,21 @@ export function publishBodyToArgv(body) {
     "--creative-statement"
   );
   pushPair(["cover", "coverPath", "cover-path"], "--cover");
-  pushPair(["coverPathH", "coverH", "cover-h", "cover-path-h"], "--cover-h");
+  pushPair(
+    [
+      "horizontalCover",
+      "horizontalCoverPath",
+      "coverHorizontal",
+      "horizontal-cover",
+      "horizontal-cover-path",
+      "cover-horizontal",
+      "coverPathH",
+      "coverH",
+      "cover-h",
+      "cover-path-h",
+    ],
+    "--horizontal-cover"
+  );
   pushPair(["blblCategory", "blbl-category"], "--blbl-category");
   const rawTitleByPlatform =
     body.titleByPlatform !== undefined
@@ -1220,6 +1244,12 @@ const SHARED_PUBLISH_BODY_KEYS = [
   "cover",
   "coverPath",
   "cover-path",
+  "horizontalCover",
+  "horizontalCoverPath",
+  "coverHorizontal",
+  "horizontal-cover",
+  "horizontal-cover-path",
+  "cover-horizontal",
   "coverPathH",
   "coverH",
   "cover-h",
@@ -1797,13 +1827,15 @@ export function publishHelpText() {
                             其他平台忽略；找不到入口或短视频不支持时告警继续，回执写「章节：已开启/不支持/失败」）
       --original / --no-original        开启/关闭原创声明（仅小红书/视频号生效，默认按发布设置开启，
                             与 --creative-statement 独立并存；其他平台忽略；开启时设置失败或无原创资格会中止本条发布）
-      --cover <path>    自定义竖版封面图片路径（3:4，抖音/快手/视频号生效；自动归一为 1080×1440 JPEG；
-                            视频号仅收 jpg/png）。未传 --cover-h 时，抖音/视频号将基于竖封面自动生成 1440×1080（4:3 居中+模糊背景）横版封面。
+      --cover <path>    自定义竖版封面图片路径（3:4，抖音/快手/视频号/哔哩哔哩/百家号生效；自动归一为 1080×1440 JPEG；
+                            视频号仅收 jpg/png；B 站与百家号未传横版封面时复用此图）。未传 --horizontal-cover / --cover-h 时，
+                            抖音/视频号将基于竖封面自动生成 1440×1080（4:3 居中+模糊背景）横版封面。
                             单文件模式传绝对路径；--dir 批量模式下全局覆盖 xlsx「封面」列，
                             未传时用 xlsx 每行的封面列（相对路径相对视频目录解析）
-      --cover-h <path>  自定义横版封面图片路径（4:3，仅抖音/视频号生效；自动归一为 1440×1080 JPEG，
-                            居中裁切不拉伸；视频号仅收 jpg/png）。--dir 批量模式下全局覆盖 xlsx「横版封面」列。
-                            哔哩哔哩若给了 --cover-h 或 --cover，会合成 1920×1080（16:9，主体居中+模糊背景）再上传
+      --horizontal-cover <path>  自定义横版封面图片路径（4:3 推荐，如 1440×1080；兼容别名 --cover-h / --cover-horizontal；
+                            抖音/视频号/哔哩哔哩/百家号生效；自动归一为 1440×1080 JPEG，居中裁切不拉伸；视频号仅收 jpg/png）。
+                            --dir 批量模式下全局覆盖 xlsx「横版封面」列。
+                            哔哩哔哩若给了 --horizontal-cover / --cover-h 或 --cover，会合成 1920×1080（16:9，主体居中+模糊背景）并同步 4:3/16:9 双比例再上传
       --blbl-category <名称>  哔哩哔哩分区（按投稿页分区列表 title 精确匹配，如 人工智能、知识）。
                             缺省为「人工智能」。其他平台忽略。--dir 批量时，行内 xlsx「B站分区」优先于本参数
       --title-by-platform <json> 分平台标题覆盖（JSON 对象，平台 key 如 '{"dy":"抖音标题","bjh":"百家号标题"}'；优先级高于 --title）

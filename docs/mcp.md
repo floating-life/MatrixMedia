@@ -111,8 +111,8 @@ MCP Server 按以下顺序寻找 MatrixMedia：环境变量 `MATRIXMEDIA_BIN`（
 | `publishAt`    | 否   | 定时发布，`YYYY-MM-DD HH:mm:ss`                               |
 | `show`         | 否   | 是否显示底层浏览器窗口                                        |
 | `draft`             | 否   | `true` 时保存到草稿箱，不直接发布                             |
-| `cover`             | 否   | 自定义竖版封面图片路径（3:4 最佳；抖音 / 快手 / 视频号；视频号仅收 jpg/png） |
-| `coverPathH`        | 否   | 自定义横版封面(4:3)路径（仅抖音 / 视频号生效；居中裁切为 1440×1080 JPEG；未传但有 `cover` 时自动由竖封面居中+模糊补边生成 4:3） |
+| `cover`             | 否   | 自定义竖版封面图片路径（3:4 最佳；抖音 / 快手 / 视频号 / 哔哩哔哩 / 百家号；视频号仅收 jpg/png；B 站未传横版封面时复用此图） |
+| `horizontalCover`   | 否   | 自定义横版封面(4:3)路径（兼容旧名 `coverPathH`；抖音 / 视频号 / 哔哩哔哩 / 百家号生效；推荐 4:3 如 1440×1080；抖音/视频号未传但有 `cover` 时自动由竖封面居中+模糊补边生成 4:3） |
 | `creativeStatement` | 否   | 创作声明 / 视频号视频标注                                     |
 | `aiChapters`        | 否   | 布尔值；AI 自动章节开关（仅 `dy` / `ks` / `xhs` 生效，其他平台忽略；未传时按发布设置默认开启；透传 `--ai-chapters` / `--no-ai-chapters`；不支持或重试后失败不中止发布，回执附带「`章节：已开启/不支持/失败`」） |
 | `originalStatement` | 否   | 布尔值；原创声明开关（仅 `xhs` / `sph` 生效，其他平台忽略；与 `creativeStatement` 独立并存；未传时按发布设置默认开启；透传 `--original` / `--no-original`；开启时失败或无原创资格中止本条发布） |

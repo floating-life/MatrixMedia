@@ -4,6 +4,7 @@ import { ipcMain, app, BrowserWindow, dialog } from "electron";
 import puppeteerCore from "puppeteer-core";
 import { addExtra } from "puppeteer-extra";
 import pie from "puppeteer-in-electron";
+import { installSameSitePopupPolicy } from "./windowNavigationGuard.js";
 import path from "path";
 import fs from "fs";
 import Type from "./Type";
@@ -37,6 +38,64 @@ import {
 } from "../../shared/publishDedupe.js";
 import { resolvePublishCompletion } from "../../shared/publishResult.js";
 import { changeData } from "../server/utils.js";
+import { emitActivityEvent } from "./activityEvents.js";
+
+/**
+ * 活动中心埋点（仅事件上报，不改变任务行为/回执/退出码）：
+ * 登录态巡检等内部任务（pt 带「状态/登录」后缀）不进活动中心。
+ */
+function shouldReportActivity(data) {
+  const pt = String((data && data.pt) || "");
+  if (!pt) return false;
+  return !pt.includes("状态") && !pt.includes("登录");
+}
+
+function activityBaseOf(data) {
+  const d = (data && data.data) || {};
+  return {
+    recordId: data && data.recordId != null ? data.recordId : null,
+    taskId: data && data.taskId != null ? data.taskId : null,
+    pt: String((data && data.pt) || ""),
+    title: String(
+      d.title || (data && (data.title || data.bookName || data.textOtherName)) || ""
+    ),
+    phone: String((data && data.phone) || ""),
+  };
+}
+
+/** 包装 transport：终态回执（done/noLogin）透传前同步上报活动中心 */
+function wrapActivityTransport(data, transport) {
+  if (!shouldReportActivity(data)) return transport;
+  if (!transport || typeof transport.reply !== "function") return transport;
+  return {
+    reply(channel, ...args) {
+      try {
+        if (channel === "puppeteerFile-done") {
+          const payload = args[0] || {};
+          const status = payload.skipped
+            ? "skipped"
+            : resolvePublishCompletion(payload).recordStatus;
+          emitActivityEvent({
+            kind: "done",
+            ...activityBaseOf(data),
+            status,
+            message: String(payload.message || ""),
+          });
+        } else if (channel === "puppeteer-noLogin") {
+          emitActivityEvent({
+            kind: "done",
+            ...activityBaseOf(data),
+            status: "login_required",
+            message: String((args[0] && args[0].message) || "登录态异常或未登录"),
+          });
+        }
+      } catch (e) {
+        console.warn("[activity] 完成事件上报失败:", e && e.message);
+      }
+      return transport.reply(channel, ...args);
+    },
+  };
+}
 
 import StealthPlugin from "puppeteer-extra-plugin-stealth";
 
@@ -125,10 +184,36 @@ export function createPuppeteerTaskRuntime({ runTask }) {
     runTask(runtimeTask, queueDone);
   };
 
+  const partitionOfTaskData = (data) =>
+    data && data.partition
+      ? canonicalAccountPartition(
+          data.partition,
+          String(data.pt || "").replace(/状态$/, "")
+        )
+      : "";
+
   return {
     enqueueTask(data, transport, userOnFinish) {
       taskQueue.push({ data, transport, userOnFinish });
       processNextTask();
+    },
+    /**
+     * 只读查询：某 partition 是否有排队中 / 执行中的任务。
+     * 供登录态巡检避开发布中的账号，不改变任何任务行为。
+     */
+    hasTaskForPartition(partition) {
+      const target = String(partition || "");
+      if (!target) return false;
+      if (
+        activeTask &&
+        taskBusy &&
+        partitionOfTaskData(activeTask.data) === target
+      ) {
+        return true;
+      }
+      return taskQueue.some(
+        (item) => partitionOfTaskData(item && item.data) === target
+      );
     },
     cancelPuppeteerTasks(reason = "上传任务已主动中断") {
       const queued = taskQueue.length;
@@ -154,12 +239,25 @@ export function createPuppeteerTaskRuntime({ runTask }) {
 
 const puppeteerTaskRuntime = createPuppeteerTaskRuntime({
   runTask(task, queueDone) {
+    // 活动中心：任务真正开始执行时上报（排队期间不上报，避免虚假「执行中」）
+    if (shouldReportActivity(task.data)) {
+      emitActivityEvent({
+        kind: "started",
+        ...activityBaseOf(task.data),
+        status: "running",
+        message: "发布任务开始执行",
+      });
+    }
     doUpload(task.data, task.transport, queueDone, task);
   },
 });
 
 function enqueueTask(data, transport, userOnFinish) {
-  puppeteerTaskRuntime.enqueueTask(data, transport, userOnFinish);
+  puppeteerTaskRuntime.enqueueTask(
+    data,
+    wrapActivityTransport(data, transport),
+    userOnFinish
+  );
 }
 
 export function cancelPuppeteerTasks(reason) {
@@ -179,6 +277,15 @@ export function hasActivePublishTasks() {
     puppeteerTaskRuntime.getQueueSize() > 0 ||
     openPublishWindows.size > 0
   );
+}
+
+/**
+ * 只读查询：某账号分区是否有排队中 / 执行中的发布任务。
+ * 供登录态巡检（loginHealthCheck）避开发布中的账号；不触碰任务行为。
+ * 传入的 partition 需为标准形态（账号树经 buildAccountPartitionOf 产出即为标准形态）。
+ */
+export function isPublishTaskActiveForPartition(partition) {
+  return puppeteerTaskRuntime.hasTaskForPartition(partition);
 }
 
 function isExpectedPublishUrl(data, currentUrl) {
@@ -976,8 +1083,8 @@ async function doUpload(data, transport, queueDone, runtimeTask) {
         });
       });
 
-      // Block any window.open() calls from the publish page (e.g. Juejin OAuth popups)
-      win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+      // 平台自己打开的弹窗（预览/编辑/确认等）同源放行，跨域仍拒绝
+      installSameSitePopupPolicy(win);
 
       // 站点在上传中常注册 beforeunload；用户主动关窗时二次确认，程序自动关窗见 skipCloseConfirmation。
       win.webContents.on("will-prevent-unload", (event) => {

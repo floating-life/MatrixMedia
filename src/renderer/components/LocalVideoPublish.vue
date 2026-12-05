@@ -184,32 +184,34 @@
             }}</span>
           </div>
           <p class="bt2-tip">
-            选填（竖版 3:4 最佳）。设置后抖音 / 快手 / 视频号会使用自定义封面（视频号仅支持
-            jpg/png），不选则由平台自动截取视频帧。
+            选填（竖版 3:4 最佳）。设置后抖音 / 快手 / 视频号 / 哔哩哔哩 / 百家号会使用自定义封面（视频号仅支持
+            jpg/png；未设横版封面时 B 站/百家号也会复用此图），不选则由平台自动截取视频帧。
           </p>
         </el-form-item>
         <el-form-item label="横版封面(4:3)">
           <div class="cover-field-row">
             <el-button size="small" @click="chooseCoverHImage">{{
-              form.coverPathH ? "重新选择横版封面" : "选择横版封面(4:3)"
+              form.coverPathH || form.horizontalCoverPath
+                ? "重新选择横版封面"
+                : "选择横版封面(4:3)"
             }}</el-button>
             <el-button
-              v-if="form.coverPathH"
+              v-if="form.coverPathH || form.horizontalCoverPath"
               type="text"
               size="small"
               class="cover-clear"
-              @click="form.coverPathH = ''"
+              @click="clearCoverHImage"
               >清除</el-button
             >
             <span
-              v-if="form.coverPathH"
+              v-if="form.coverPathH || form.horizontalCoverPath"
               class="cover-name"
-              :title="form.coverPathH"
+              :title="form.coverPathH || form.horizontalCoverPath"
               >{{ coverHFileName }}</span
             >
           </div>
           <p class="bt2-tip">
-            选填（仅抖音 / 视频号生效）。指定后将居中裁切为 1440×1080（4:3）；留空但已选竖版封面时，自动由竖封面居中并两侧模糊补边生成 4:3 横版封面（视频号仅支持 jpg/png）。
+            选填，推荐 4:3（如 1440×1080）。用于 <strong>抖音 / 视频号 / 哔哩哔哩 / 百家号</strong>：抖音/视频号指定后居中裁切为 1440×1080（留空但已选竖封面时自动居中并模糊补边生成 4:3，视频号仅支持 jpg/png）；哔哩哔哩自动同步 4:3 推荐与 16:9 个人空间封面。
           </p>
         </el-form-item>
         <el-alert
@@ -1410,8 +1412,9 @@ export default {
         descByPlatform: {},
         // 自定义封面图片绝对路径（竖版 3:4；发布第一步选图；重发时从历史记录带入）
         coverPath: "",
-        // 横版封面绝对路径（4:3，仅抖音 / 视频号生效；留空时有竖封面则自动生成）
+        // 横版封面绝对路径（4:3，抖音 / 视频号 / B 站 / 百家号生效；与 horizontalCoverPath 同步兼容）
         coverPathH: "",
+        horizontalCoverPath: "",
         noDownload: false,
         dySyncToutiao: readDySyncToutiaoPreference(),
       },
@@ -1453,7 +1456,11 @@ export default {
       return this.form.coverPath ? fileBaseName(this.form.coverPath) : "";
     },
     coverHFileName() {
-      return this.form.coverPathH ? fileBaseName(this.form.coverPathH) : "";
+      const p = this.form.coverPathH || this.form.horizontalCoverPath;
+      return p ? fileBaseName(p) : "";
+    },
+    horizontalCoverFileName() {
+      return this.coverHFileName;
     },
     isDirBatchMode() {
       return Array.isArray(this.dirBatchFiles) && this.dirBatchFiles.length > 0;
@@ -1808,7 +1815,17 @@ export default {
     },
     async chooseCoverHImage() {
       const picked = await ipcRenderer.invoke("dialog:openImageFile");
-      if (picked) this.form.coverPathH = picked;
+      if (picked) {
+        this.form.coverPathH = picked;
+        this.form.horizontalCoverPath = picked;
+      }
+    },
+    async chooseHorizontalCoverImage() {
+      return this.chooseCoverHImage();
+    },
+    clearCoverHImage() {
+      this.form.coverPathH = "";
+      this.form.horizontalCoverPath = "";
     },
     platformSupportsTitleOverride(pt) {
       const canonical = safeResolvePlatformRuleKey(pt);
@@ -1916,6 +1933,7 @@ export default {
         descByPlatform: {},
         coverPath: "",
         coverPathH: "",
+        horizontalCoverPath: "",
         noDownload: false,
         dySyncToutiao: readDySyncToutiaoPreference(),
       };
@@ -1979,7 +1997,12 @@ export default {
           "description"
         ),
         coverPath: (form.coverPath || "").trim(),
-        coverPathH: (form.coverPathH || "").trim(),
+        coverPathH: (form.coverPathH || form.horizontalCoverPath || "").trim(),
+        horizontalCoverPath: (
+          form.horizontalCoverPath ||
+          form.coverPathH ||
+          ""
+        ).trim(),
         noDownload: form.noDownload === true,
         dySyncToutiao,
       };
@@ -2090,7 +2113,11 @@ export default {
         this.form.descByPlatform,
         "description"
       );
-      const coverPathH = (this.form.coverPathH || "").trim();
+      const coverPathH = (
+        this.form.coverPathH ||
+        this.form.horizontalCoverPath ||
+        ""
+      ).trim();
       const metadata = normalizeVideoMetadata({
         title: bt1,
         description: sanitizeDescription(this.form.description),
@@ -2111,6 +2138,7 @@ export default {
           bq: formatBqFromTags(metadata.tags),
           coverPath: (this.form.coverPath || "").trim(),
           ...(coverPathH ? { coverPathH } : {}),
+          horizontalCoverPath: coverPathH,
           ...(Object.keys(titleByPlatform).length > 0 ? { titleByPlatform } : {}),
           ...(Object.keys(descByPlatform).length > 0 ? { descByPlatform } : {}),
           noDownload: this.form.noDownload === true,
@@ -3380,6 +3408,7 @@ export default {
         descByPlatform: {},
         coverPath: "",
         coverPathH: "",
+        horizontalCoverPath: "",
         noDownload: false,
         dySyncToutiao: readDySyncToutiaoPreference(),
       };
@@ -3598,7 +3627,7 @@ export default {
         return;
       }
       const coverHError = this.validateCoverPath(
-        this.form.coverPathH,
+        this.form.coverPathH || this.form.horizontalCoverPath,
         platforms.map((p) => p.pt),
         "横版封面"
       );
@@ -3746,6 +3775,8 @@ export default {
                 ...(video.data.coverPathH
                   ? { coverPathH: video.data.coverPathH }
                   : {}),
+                horizontalCoverPath:
+                  video.data.horizontalCoverPath || video.data.coverPathH || "",
                 ...(Array.isArray(video.data.ruleAdjustments) &&
                 video.data.ruleAdjustments.length > 0
                   ? {
@@ -3826,6 +3857,8 @@ export default {
                 ...(video.data.coverPathH
                   ? { coverPathH: video.data.coverPathH }
                   : {}),
+                horizontalCoverPath:
+                  video.data.horizontalCoverPath || video.data.coverPathH || "",
                 ...(Array.isArray(video.data.ruleAdjustments) &&
                 video.data.ruleAdjustments.length > 0
                   ? {
@@ -3876,6 +3909,8 @@ export default {
                 ...(video.data.coverPathH
                   ? { coverPathH: video.data.coverPathH }
                   : {}),
+                horizontalCoverPath:
+                  video.data.horizontalCoverPath || video.data.coverPathH || "",
                 ...(Array.isArray(video.data.ruleAdjustments) &&
                 video.data.ruleAdjustments.length > 0
                   ? {

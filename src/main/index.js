@@ -30,6 +30,7 @@ import path from "path";
 import pie from "puppeteer-in-electron";
 import { isCliMode, runCliMain } from "./cli";
 import { startScheduledPublishScheduler } from "./services/scheduledPublish";
+import { startLoginHealthCheck } from "./services/loginHealthCheck";
 import {
   installMainProcessLogFile,
   getMainProcessLogDir,
@@ -258,6 +259,19 @@ function onAppReady() {
   } catch (err) {
     // 定时调度出错不得阻止桌面端启动
     console.error("[startup] 定时发布调度启动失败:", (err && err.message) || err);
+  }
+  // 登录态定时巡检（仅 GUI；CLI 模式在 startApplication 提前 return，不会走到这里）
+  try {
+    startLoginHealthCheck({
+      focusMainWindow: () => {
+        if (mainWin && !mainWin.isDestroyed()) {
+          if (!mainWin.isVisible()) mainWin.show();
+          mainWin.focus();
+        }
+      },
+    });
+  } catch (err) {
+    console.error("[startup] 登录态巡检启动失败:", (err && err.message) || err);
   }
   initWindow((win) => {
     mainWin = win;

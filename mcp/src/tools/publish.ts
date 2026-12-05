@@ -118,12 +118,17 @@ export const publishVideoTool: Tool = {
       cover: {
         type: "string",
         description:
-          "Optional absolute path to a custom vertical (3:4) cover image. Effective for Douyin (dy), Kuaishou (ks) and Shipinhao (sph) single-file publish; normalized to 1080x1440 JPEG. When coverPathH is omitted, Douyin and Shipinhao auto-generate a 1440x1080 (4:3) horizontal cover from this portrait cover. Shipinhao accepts jpg/png only.",
+          "Optional absolute path to a custom vertical (3:4) cover image. Effective for Douyin (dy), Kuaishou (ks), Shipinhao (sph), Bilibili (blbl) and Baijiahao (bjh) single-file publish; normalized to 1080x1440 JPEG for vertical slots. When horizontalCover/coverPathH is omitted, Douyin/Shipinhao auto-generate a 1440x1080 (4:3) horizontal cover and Bilibili/Baijiahao fall back to this image. Shipinhao accepts jpg/png only.",
+      },
+      horizontalCover: {
+        type: "string",
+        description:
+          "Optional absolute path to a custom horizontal (4:3) cover image (e.g. 1440x1080). Effective for Douyin (dy), Shipinhao (sph), Bilibili (blbl) and Baijiahao (bjh); alias of legacy coverPathH. Shipinhao accepts jpg/png only.",
       },
       coverPathH: {
         type: "string",
         description:
-          "Optional absolute path to a custom horizontal (4:3) cover image. Effective for Douyin (dy) and Shipinhao (sph); normalized to 1440x1080 JPEG (center crop without stretching). Shipinhao accepts jpg/png only.",
+          "Legacy alias of horizontalCover: optional absolute path to a custom horizontal (4:3) cover image.",
       },
       collection: {
         type: "string",
@@ -246,6 +251,8 @@ export async function handlePublishVideo(
       ? args.originalStatement
       : undefined;
   const cover = args.cover == null ? "" : String(args.cover).trim();
+  const horizontalCover =
+    args.horizontalCover == null ? "" : String(args.horizontalCover).trim();
   const rawCoverH =
     args.coverPathH !== undefined ? args.coverPathH : args.coverH;
   const coverPathH = rawCoverH == null ? "" : String(rawCoverH).trim();
@@ -410,7 +417,11 @@ export async function handlePublishVideo(
       ? ["--no-original"]
       : []),
     ...(cover ? ["--cover", cover] : []),
-    ...(coverPathH ? ["--cover-h", coverPathH] : []),
+    ...(horizontalCover
+      ? ["--horizontal-cover", horizontalCover]
+      : coverPathH
+      ? ["--cover-h", coverPathH]
+      : []),
     ...(titleByPlatform && Object.keys(titleByPlatform).length > 0
       ? ["--title-by-platform", JSON.stringify(titleByPlatform)]
       : []),

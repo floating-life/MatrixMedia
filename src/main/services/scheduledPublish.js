@@ -327,8 +327,11 @@ export function buildTaskPayloadFromRecord(record) {
   }
 
   const coverPathH = String(
-    record.coverPathH ||
-      (record.publishOptions && record.publishOptions.coverPathH) ||
+    record.horizontalCoverPath ||
+      record.coverPathH ||
+      (record.publishOptions &&
+        (record.publishOptions.horizontalCoverPath ||
+          record.publishOptions.coverPathH)) ||
       ""
   ).trim();
   const extrasPatch = buildPlatformExtrasPatch(record.pt, {
@@ -341,6 +344,7 @@ export function buildTaskPayloadFromRecord(record) {
       : {};
   if (coverPathH) {
     effectivePublishOptions.coverPathH = coverPathH;
+    effectivePublishOptions.horizontalCoverPath = coverPathH;
   }
   Object.assign(effectivePublishOptions, extrasPatch);
   const effectiveRuleSummary =
@@ -373,9 +377,9 @@ export function buildTaskPayloadFromRecord(record) {
       ...effectiveMetadata.legacy,
       creativeStatement: normalizeCreativeStatement(record.creativeStatement),
       ...extrasPatch,
-      // 定时视频发布透传封面（dy/ks/sph 读 data.data.coverPath，
-      // 缺失会静默跳过自定义封面；文章分支一直有传，视频分支上游漏了）
+      // 定时视频发布透传封面（dy/ks/sph/blbl/bjh 读 data.data.coverPath / coverPathH / horizontalCoverPath）
       coverPath: record.coverPath || "",
+      horizontalCoverPath: coverPathH || "",
       ...(coverPathH ? { coverPathH } : {}),
       // 快手禁下载红线参数：定时触发时从记录字段回传（GUI 勾选/CLI --no-download 落档）
       noDownload: record.noDownload === true,
