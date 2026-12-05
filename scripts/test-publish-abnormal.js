@@ -1075,6 +1075,27 @@ function createSignalPage(urls, full, overlay) {
     }
   }
 
+  // 抖音章节回执「章节：已提交智能生成」不是发布成功信号。
+  // 「章节弹窗未能关闭，未点击发布」发生在点发布之前，与点击后未确认的异常文案不同。
+  {
+    const before = "https://creator.douyin.com/creator-micro/content/post/video";
+    const page = createSignalPage(
+      [before, before],
+      "章节：已提交智能生成",
+      "章节：已提交智能生成"
+    );
+    const signal = await waitForPublishSignal(page, before, 2000, {
+      platform: "抖音",
+    });
+    assert.strictEqual(signal.ok, false);
+    assert.strictEqual(signal.signal, "none");
+    assert.notStrictEqual(
+      "章节弹窗未能关闭，未点击发布",
+      PUBLISH_UNCONFIRMED_MESSAGE
+    );
+    assert.ok(!PUBLISH_UNCONFIRMED_MESSAGE.includes("已提交智能生成"));
+  }
+
   console.log("test-publish-abnormal: 全部断言通过");
 })().catch((e) => {
   console.error(e);

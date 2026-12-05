@@ -24,6 +24,8 @@ export const AI_CHAPTERS_STATUS = Object.freeze({
   UNSUPPORTED: "unsupported",
   FAILED: "failed",
   SKIPPED: "skipped",
+  /** 抖音「章节要点」弹窗已点「智能生成」并关掉弹窗，不等生成完成 */
+  SUBMITTED: "submitted",
 });
 
 export const ORIGINAL_STATEMENT_STATUS = Object.freeze({
@@ -37,6 +39,7 @@ const AI_CHAPTERS_STATUS_LABELS = Object.freeze({
   [AI_CHAPTERS_STATUS.ENABLED]: "已开启",
   [AI_CHAPTERS_STATUS.UNSUPPORTED]: "不支持",
   [AI_CHAPTERS_STATUS.FAILED]: "失败",
+  [AI_CHAPTERS_STATUS.SUBMITTED]: "已提交智能生成",
 });
 
 const ORIGINAL_STATEMENT_STATUS_LABELS = Object.freeze({
@@ -333,8 +336,8 @@ export function isOriginalStatementRequested(task) {
 }
 
 /**
- * 格式化 AI 章节回执片段：「章节：已开启」「章节：不支持」「章节：失败」。
- * 未执行（skipped / 空）返回空串。
+ * 格式化 AI 章节回执片段：「章节：已开启」「章节：不支持」「章节：失败」
+ * 「章节：已提交智能生成」。未执行（skipped / 空）返回空串。
  * @param {string} status
  * @returns {string}
  */
@@ -458,6 +461,8 @@ export function buildHistoryExtrasDisplay(record) {
             ? "warning"
             : status === AI_CHAPTERS_STATUS.UNSUPPORTED
             ? "info"
+            : status === AI_CHAPTERS_STATUS.SUBMITTED
+            ? "success"
             : enabled === false
             ? "info"
             : "success";

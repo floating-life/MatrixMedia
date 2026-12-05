@@ -38,14 +38,23 @@ import {
 import {
   isAiChaptersRequested,
   appendPublishReceiptNote,
+  AI_CHAPTERS_STATUS,
+  formatAiChaptersReceipt,
 } from "../../../shared/publishExtras.js";
-import { executeAiChaptersFlow } from "../../../shared/publishExtrasDom.js";
+import {
+  executeAiChaptersFlow,
+  dumpExtrasDiagnostics,
+  runDyChapterModalDomAction,
+} from "../../../shared/publishExtrasDom.js";
 
 /**
- * 抖音发布页「AI 自动章节」选择器与候选文案集中配置【未经真机校准，待真机存草稿核对】。
- * 找不到入口或短视频不支持时告警并继续发布，回执写「章节：不支持」；
- * 点选后回读未选中时重试一次，仍失败则告警继续，回执写「章节：失败」。
+ * 抖音发布页「AI 自动章节」。
+ * 旧版是开关：找不到入口或短视频不支持时告警并继续，回执「章节：不支持」；
+ * 点选后回读未选中时重试一次，仍失败则告警继续，回执「章节：失败」。
+ * 2026-12-05 起章节改成「章节要点」弹窗：点「智能生成」后不等生成完成，关掉弹窗再发布，
+ * 回执「章节：已提交智能生成」。弹窗关不掉则在点发布前失败，允许外层重试。
  */
+export const DY_CHAPTER_MODAL_BLOCKING_MESSAGE = "章节弹窗未能关闭，未点击发布";
 export const DY_AI_CHAPTERS_SELECTORS = Object.freeze({
   wujieHost: "",
   sectionKeywords: [
@@ -67,7 +76,13 @@ export const DY_AI_CHAPTERS_SELECTORS = Object.freeze({
     "智能章节",
     "AI智能章节",
   ],
-  entryButtonKeywords: ["添加章节", "设置章节", "视频章节", "编辑章节"],
+  entryButtonKeywords: [
+    "添加章节",
+    "设置章节",
+    "视频章节",
+    "编辑章节",
+    "章节要点",
+  ],
   unsupportedPatterns: [
     "不支持章节",
     "暂不支持",
@@ -122,10 +137,276 @@ export const DY_AI_CHAPTERS_SELECTORS = Object.freeze({
   diagKeywords: ["章节", "AI", "智能生成", "自动添加"],
 });
 
+function dyChapterTimeouts(timeouts) {
+  const t = timeouts || {};
+  return {
+    afterClickDelayMs:
+      t.afterClickDelayMs !== undefined ? t.afterClickDelayMs : 200,
+    generateObserveMs:
+      t.generateObserveMs !== undefined ? t.generateObserveMs : 5000,
+    generatePollMs: t.generatePollMs !== undefined ? t.generatePollMs : 250,
+    closeSettleMs: t.closeSettleMs !== undefined ? t.closeSettleMs : 250,
+  };
+}
+
+function dyModalIsOpen(res) {
+  return Boolean(res && typeof res === "object" && res.open === true);
+}
+
+async function waitDyMs(page, ms) {
+  const delay = Math.max(0, Number(ms) || 0);
+  if (!delay) return;
+  if (page && typeof page.waitForTimeout === "function") {
+    await page.waitForTimeout(delay).catch(() => {});
+    return;
+  }
+  await new Promise((resolve) => setTimeout(resolve, delay));
+}
+
+function dyModalPayload(action) {
+  return { action, cfg: DY_AI_CHAPTERS_SELECTORS };
+}
+
+async function readDyChapterModal(page, action) {
+  return page.evaluate(runDyChapterModalDomAction, dyModalPayload(action));
+}
+
+async function dumpDyChapterDiag(page, stage, ctx) {
+  await dumpExtrasDiagnostics(page, {
+    platformTag: "dy",
+    platformLabel: "抖音",
+    featureTag: "ai-chapters",
+    stage,
+    cfg: DY_AI_CHAPTERS_SELECTORS,
+    data: ctx && ctx.data,
+    window: ctx && ctx.window,
+    captureScreenshot: capturePublishFailureScreenshot,
+  });
+}
+
+/** 真实鼠标点击。0×0、不可见、坐标 (0,0) 一律不点。 */
+async function mouseClickDyPoint(page, point, label) {
+  if (!point || point.ok !== true) return false;
+  const x = Number(point.x);
+  const y = Number(point.y);
+  const w = Number(point.w);
+  const h = Number(point.h);
+  if (!(w > 0) || !(h > 0) || !Number.isFinite(x) || !Number.isFinite(y)) {
+    console.warn(`[dy][ai-chapters] 跳过${label}：元素不可见或尺寸为 0`);
+    return false;
+  }
+  if (x === 0 && y === 0) {
+    console.warn(`[dy][ai-chapters] 跳过${label}：坐标为 (0,0)`);
+    return false;
+  }
+  if (!page || !page.mouse || typeof page.mouse.click !== "function") {
+    console.warn(`[dy][ai-chapters] 跳过${label}：页面不支持真实鼠标点击`);
+    return false;
+  }
+  await page.mouse.click(x, y, { delay: 80 });
+  console.log(
+    `[dy][ai-chapters] 真实点击${label} at (${Math.round(x)},${Math.round(y)})`
+  );
+  return true;
+}
+
+/**
+ * 关闭章节弹窗或挡住发布的创作者弹窗。
+ * 每轮：关闭图标 →「取消」→ Esc，每步后确认弹窗不可见。最多 3 轮。
+ */
+async function closeDyChapterModal(page, timeouts) {
+  const t = dyChapterTimeouts(timeouts);
+  for (let round = 1; round <= 3; round++) {
+    const state = await readDyChapterModal(page, "inspect");
+    if (!dyModalIsOpen(state)) {
+      return {
+        ok: true,
+        method: round === 1 ? "already-closed" : "closed",
+        rounds: round - 1,
+      };
+    }
+    let method = "";
+    const icon = await readDyChapterModal(page, "locate_close");
+    if (icon && icon.ok && (await mouseClickDyPoint(page, icon, "关闭图标"))) {
+      method = "close-icon";
+      await waitDyMs(page, t.closeSettleMs);
+      const afterIcon = await readDyChapterModal(page, "inspect");
+      if (!dyModalIsOpen(afterIcon)) {
+        console.log(
+          `[dy][ai-chapters] 第 ${round} 轮点击关闭图标后弹窗已不可见`
+        );
+        return { ok: true, method: "close-icon", rounds: round };
+      }
+    }
+    const cancel = await readDyChapterModal(page, "locate_cancel");
+    if (
+      cancel &&
+      cancel.ok &&
+      (await mouseClickDyPoint(page, cancel, "「取消」"))
+    ) {
+      method = "cancel";
+      await waitDyMs(page, t.closeSettleMs);
+      const afterCancel = await readDyChapterModal(page, "inspect");
+      if (!dyModalIsOpen(afterCancel)) {
+        console.log(`[dy][ai-chapters] 第 ${round} 轮点击「取消」后弹窗已不可见`);
+        return { ok: true, method: "cancel", rounds: round };
+      }
+    }
+    if (page && page.keyboard && typeof page.keyboard.press === "function") {
+      await page.keyboard.press("Escape");
+      method = "escape";
+      console.log(`[dy][ai-chapters] 第 ${round} 轮发送 Esc`);
+      await waitDyMs(page, t.closeSettleMs);
+      const afterEsc = await readDyChapterModal(page, "inspect");
+      if (!dyModalIsOpen(afterEsc)) {
+        console.log(`[dy][ai-chapters] 第 ${round} 轮 Esc 后弹窗已不可见`);
+        return { ok: true, method: "escape", rounds: round };
+      }
+    }
+    console.warn(
+      `[dy][ai-chapters] 第 ${round} 轮关闭后弹窗仍可见（最后方式=${
+        method || "none"
+      }）`
+    );
+  }
+  return { ok: false, method: "failed", rounds: 3 };
+}
+
+async function watchDyGenerateKickoff(page, timeouts) {
+  const t = dyChapterTimeouts(timeouts);
+  const deadline = Date.now() + Math.max(0, t.generateObserveMs);
+  let confirmText = "";
+  let changed = false;
+  let detail = "";
+  let spins = 0;
+  while (spins < 30) {
+    spins += 1;
+    if (!confirmText) {
+      const confirm = await readDyChapterModal(page, "locate_confirm");
+      if (confirm && confirm.ok) {
+        const did = await mouseClickDyPoint(
+          page,
+          confirm,
+          `二次确认「${confirm.text || ""}」`
+        );
+        if (did) {
+          confirmText = confirm.text || "";
+          await waitDyMs(page, t.afterClickDelayMs);
+        }
+      }
+    }
+    const obs = await readDyChapterModal(page, "observe");
+    if (obs && obs.changed) {
+      changed = true;
+      detail = obs.detail || "changed";
+      console.log(`[dy][ai-chapters] 观察到变化：${detail}`);
+      break;
+    }
+    if (t.generateObserveMs <= 0 || Date.now() >= deadline) break;
+    await waitDyMs(page, t.generatePollMs);
+  }
+  if (!changed) {
+    console.log(
+      `[dy][ai-chapters] ${t.generateObserveMs}ms 内未观察到生成状态变化，不等生成完成，继续关闭弹窗`
+    );
+  }
+  return { changed, detail, confirmText };
+}
+
+function dyChapterReceipt(status, extra) {
+  return {
+    status,
+    receiptText: formatAiChaptersReceipt(status),
+    ...extra,
+  };
+}
+
+/** 弹窗已开时：点「智能生成」、最多看 5 秒、关掉弹窗。不抛错，关不掉交给发布前闸门。 */
+async function runDyChapterModalBranch(page, ctx, stage) {
+  const timeouts = ctx && ctx.timeouts;
+  const opened = await readDyChapterModal(page, "inspect");
+  console.log(
+    `[dy][ai-chapters] 找到章节弹窗（${
+      (opened && opened.kind) || "modal"
+    }，阶段=${stage}），走智能生成后关闭`
+  );
+  let submitted = false;
+  try {
+    const target = await readDyChapterModal(page, "locate_generate");
+    if (target && target.ok) {
+      submitted = await mouseClickDyPoint(page, target, "「智能生成」");
+    } else {
+      console.warn(
+        `[dy][ai-chapters] 弹窗内未找到可点击的「智能生成」（${
+          (target && target.reason) || "unknown"
+        }）`
+      );
+    }
+  } catch (err) {
+    console.warn(
+      `[dy][ai-chapters] 点击「智能生成」异常（${
+        (err && err.message) || err
+      }），继续尝试关闭弹窗`
+    );
+    submitted = false;
+  }
+  if (submitted) {
+    try {
+      await waitDyMs(page, dyChapterTimeouts(timeouts).afterClickDelayMs);
+      await watchDyGenerateKickoff(page, timeouts);
+    } catch (err) {
+      console.warn(
+        `[dy][ai-chapters] 观察生成状态异常（${
+          (err && err.message) || err
+        }），不等生成完成，继续关闭弹窗`
+      );
+    }
+  }
+  const closed = await closeDyChapterModal(page, timeouts);
+  console.log(
+    `[dy][ai-chapters] 关闭方式=${closed.method}，弹窗已关=${closed.ok}`
+  );
+  if (submitted && closed.ok) {
+    const result = dyChapterReceipt(AI_CHAPTERS_STATUS.SUBMITTED, {
+      attempts: 1,
+      closeMethod: closed.method,
+    });
+    console.log(`[dy][ai-chapters] 最终回执：${result.receiptText}`);
+    return result;
+  }
+  const reason = submitted
+    ? "已点智能生成但章节弹窗未能关闭"
+    : "章节弹窗内未找到「智能生成」";
+  console.warn(
+    `[dy][ai-chapters] 最终回执：${formatAiChaptersReceipt(
+      AI_CHAPTERS_STATUS.FAILED
+    )}（${reason}）${closed.ok ? "，告警并继续发布" : ""}`
+  );
+  await dumpDyChapterDiag(
+    page,
+    submitted ? "modal-close-failed" : "modal-no-generate",
+    ctx
+  );
+  return dyChapterReceipt(AI_CHAPTERS_STATUS.FAILED, {
+    reason,
+    attempts: 1,
+    closeMethod: closed.method,
+  });
+}
+
+async function takeDyChapterModalBranch(page, ctx, stage) {
+  const opened = await readDyChapterModal(page, "inspect").catch(() => null);
+  if (!dyModalIsOpen(opened)) return null;
+  return runDyChapterModalBranch(page, ctx, stage);
+}
+
 export async function applyDyAiChapters(
   page,
   { data, window, timeouts } = {}
 ) {
+  const ctx = { data, window, timeouts };
+  const early = await takeDyChapterModalBranch(page, ctx, "start");
+  if (early) return early;
   return executeAiChaptersFlow(page, {
     platformTag: "dy",
     platformLabel: "抖音",
@@ -134,7 +415,31 @@ export async function applyDyAiChapters(
     window,
     captureScreenshot: capturePublishFailureScreenshot,
     timeouts,
+    afterInteraction: (stage) => takeDyChapterModalBranch(page, ctx, stage),
   });
+}
+
+/**
+ * 点发布前再查一次。章节弹窗或其它可见的创作者弹层还在，就按同样顺序再关。
+ * 仍关不掉则抛明确错误，调用方不得继续点发布。不打 noRetry，外层可重试。
+ */
+export async function ensureDyNoBlockingModal(page, ctx = {}) {
+  const opened = await readDyChapterModal(page, "inspect");
+  if (!dyModalIsOpen(opened)) return { closed: true, attempted: false };
+  console.warn(
+    `[dy][ai-chapters] 发布前仍有可见弹窗（${opened.kind || "modal"}），再关一次`
+  );
+  const closed = await closeDyChapterModal(page, ctx.timeouts);
+  const still = await readDyChapterModal(page, "inspect");
+  if (!closed.ok || dyModalIsOpen(still)) {
+    await dumpDyChapterDiag(page, "pre-publish-modal", ctx);
+    const err = new Error(DY_CHAPTER_MODAL_BLOCKING_MESSAGE);
+    throw err;
+  }
+  console.log(
+    `[dy][ai-chapters] 发布前弹窗已关闭（方式=${closed.method}）`
+  );
+  return { closed: true, attempted: true, method: closed.method };
 }
 
 async function dismissDyGuideModals(page) {
@@ -1175,6 +1480,12 @@ async function clickDyPublish(page, isDraftMode) {
       ? `[dy] 已点击存草稿按钮 (${DY_DRAFT_BUTTON_SELECTOR})`
       : `[dy] 已点击发布入口 (${DY_PUBLISH_BUTTON_SELECTOR})`
   );
+}
+
+/** 闸门通过后才点发布。弹窗关不掉时 ensureDyNoBlockingModal 抛错，这里不会点到发布。 */
+export async function clickDyPublishAfterGate(page, isDraftMode, ctx = {}) {
+  await ensureDyNoBlockingModal(page, ctx);
+  await clickDyPublish(page, isDraftMode);
 }
 
 export const DY_EDITOR_SELECTOR = ".zone-container.editor-kit-container";
@@ -3681,7 +3992,7 @@ export default async function (page, data, window, event) {
     await verifyDyDescriptionBeforePublish(page, text, data);
 
     const urlBefore = readPageUrl(page);
-    await clickDyPublish(page, isDraftMode);
+    await clickDyPublishAfterGate(page, isDraftMode, { data, window });
     // 抖音网页端没有草稿箱：点击成功 ≠ 草稿已留底，回执必须如实标注（P1-4）
     console.log(
       isDraftMode

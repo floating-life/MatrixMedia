@@ -5,6 +5,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ---
 
+## [Unreleased]
+
+### Fixed
+- Douyin AI chapters: the creator page now opens a「章节要点」dialog instead of a switch. Click「智能生成」, close the dialog without waiting for generation, and refuse to click publish while that dialog (or any other blocking creator modal) is still open.
+
 ## [0.5.4] - 2026-05-06
 
 ### Added

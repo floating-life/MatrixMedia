@@ -422,7 +422,194 @@ const fastTimeouts = {
   dialogTimeoutMs: 60,
   readbackTimeoutMs: 60,
   pollIntervalMs: 10,
+  generateObserveMs: 0,
+  generatePollMs: 0,
+  closeSettleMs: 0,
 };
+
+function box(x, y, w, h) {
+  return { x, y, width: w, height: h };
+}
+
+function hitTestDeep(root, x, y) {
+  let found = null;
+  const walk = (el) => {
+    if (el !== root && !el.hidden) {
+      const r = el.getBoundingClientRect();
+      const left = r.left != null ? r.left : r.x;
+      const top = r.top != null ? r.top : r.y;
+      if (
+        r.width > 0 &&
+        r.height > 0 &&
+        x >= left &&
+        x <= left + r.width &&
+        y >= top &&
+        y <= top + r.height
+      ) {
+        let blocked = false;
+        let cur = el;
+        while (cur) {
+          if (cur.hidden) blocked = true;
+          cur = cur.parentElement;
+        }
+        if (!blocked) found = el;
+      }
+    }
+    for (const ch of el.children) walk(ch);
+  };
+  walk(root);
+  return found;
+}
+
+function installChapterPointer(page, body) {
+  const clicks = [];
+  page._keys = [];
+  page.mouse = {
+    async move() {},
+    async click(x, y) {
+      clicks.push({ x, y, hit: "" });
+      const hit = hitTestDeep(body, x, y);
+      if (hit) {
+        clicks[clicks.length - 1].hit = String(hit.textContent || hit.className || "");
+        hit.click();
+      }
+    },
+  };
+  page._mouseClicks = clicks;
+  const prevPress = page.keyboard.press.bind(page.keyboard);
+  page.keyboard.press = async (key) => {
+    page._keys.push(key);
+    if (key === "Escape" && typeof page._onEscape === "function") page._onEscape();
+    else await prevPress(key);
+  };
+  const waits = [];
+  const prevWait = page.waitForSelector.bind(page);
+  page.waitForSelector = async (sel, opt) => {
+    waits.push(sel);
+    return prevWait(sel, opt);
+  };
+  page._waits = waits;
+  return clicks;
+}
+
+/**
+ * 复现 2026-12-05 真机结构：外层 chapter-modal 高度为 0，可见的是内部 wrap。
+ * publish / 存草稿放在弹窗外，用来确认没点到发布区。
+ */
+function mountDyChapterModal(body, hooks = {}) {
+  const root = body.appendChild(
+    new FakeElement("div", {
+      attrs: { class: "chapter-modal-eN8zOH" },
+      rect: box(0, -477, 1286, 0),
+    })
+  );
+  const wrap = root.appendChild(
+    new FakeElement("div", {
+      attrs: { class: "dy-creator-content-modal-wrap dy-creator-content-modal-wrap-center" },
+      rect: box(40, 40, 1100, 700),
+    })
+  );
+  const dialog = wrap.appendChild(
+    new FakeElement("div", {
+      attrs: { role: "dialog", class: "dy-creator-content-modal-content" },
+      rect: box(50, 50, 1080, 680),
+    })
+  );
+  dialog.appendChild(
+    new FakeElement("div", {
+      attrs: { id: "dy-creator-content-modal-title" },
+      text: "章节要点",
+      rect: box(80, 60, 120, 24),
+    })
+  );
+  const closeBtn = dialog.appendChild(
+    new FakeElement("button", {
+      attrs: { class: "semi-modal-close", "aria-label": "close" },
+      text: "×",
+      rect: box(1080, 56, 24, 24),
+      onClick() {
+        if (hooks.onClose) hooks.onClose(root);
+        else root.hidden = true;
+      },
+    })
+  );
+  const zeroGen = dialog.appendChild(
+    new FakeElement("button", {
+      attrs: { class: "semi-button" },
+      text: "智能生成",
+      rect: box(0, 0, 0, 0),
+    })
+  );
+  let generate = null;
+  if (hooks.omitGenerate !== true) {
+    generate = dialog.appendChild(
+      new FakeElement("button", {
+        attrs: { class: "semi-button semi-button-primary" },
+        text: hooks.generateText != null ? hooks.generateText : " 智能生成 ",
+        rect: box(600, 500, 108, 34),
+        onClick(self) {
+          if (hooks.onGenerate) hooks.onGenerate(self, dialog, root);
+        },
+      })
+    );
+  }
+  dialog.appendChild(
+    new FakeElement("button", {
+      attrs: { class: "semi-button" },
+      text: "手动添加",
+      rect: box(480, 500, 100, 34),
+    })
+  );
+  const cancelBtn = dialog.appendChild(
+    new FakeElement("button", {
+      text: "取消",
+      rect: box(860, 640, 72, 32),
+      onClick() {
+        if (hooks.onCancel) hooks.onCancel(root);
+        else root.hidden = true;
+      },
+    })
+  );
+  const saveBtn = dialog.appendChild(
+    new FakeElement("button", {
+      text: "保存",
+      disabled: true,
+      rect: box(950, 640, 72, 32),
+    })
+  );
+  const publishBtn = body.appendChild(
+    new FakeElement("button", {
+      attrs: { id: "popover-tip-container" },
+      text: "发布",
+      rect: box(860, 900, 80, 36),
+    })
+  );
+  const draftBtn = body.appendChild(
+    new FakeElement("button", {
+      text: "存草稿",
+      rect: box(760, 900, 80, 36),
+    })
+  );
+  const outsideOk = body.appendChild(
+    new FakeElement("button", {
+      text: "确定",
+      rect: box(20, 900, 60, 32),
+    })
+  );
+  return { root, dialog, closeBtn, zeroGen, generate, cancelBtn, saveBtn, publishBtn, draftBtn, outsideOk };
+}
+
+function assertNoPublishClicks(parts, clicks) {
+  assert.strictEqual(parts.publishBtn.clickCount, 0);
+  assert.strictEqual(parts.draftBtn.clickCount, 0);
+  assert.strictEqual(parts.saveBtn.clickCount, 0);
+  assert.strictEqual(parts.outsideOk.clickCount, 0);
+  assert.strictEqual(parts.zeroGen.clickCount, 0);
+  for (const c of clicks) {
+    assert.ok(!(c.x === 0 && c.y === 0), `不应点击原点 ${c.x},${c.y}`);
+    assert.ok(!/发布|存草稿|保存/.test(c.hit), `鼠标点到了发布区：${c.hit}`);
+  }
+}
 
 async function runTests() {
   const origWarn = console.warn;
@@ -504,6 +691,15 @@ async function runTests() {
   assert.strictEqual(publishExtras.formatAiChaptersReceipt("enabled"), "章节：已开启");
   assert.strictEqual(publishExtras.formatAiChaptersReceipt("unsupported"), "章节：不支持");
   assert.strictEqual(publishExtras.formatAiChaptersReceipt("failed"), "章节：失败");
+  assert.strictEqual(publishExtras.formatAiChaptersReceipt("submitted"), "章节：已提交智能生成");
+  assert.strictEqual(publishExtras.formatAiChaptersStatusLabel("submitted"), "已提交智能生成");
+  const submittedTags = publishExtras.buildHistoryExtrasDisplay({
+    pt: "抖音",
+    aiChapters: true,
+    aiChaptersStatus: "submitted",
+  });
+  assert.strictEqual(submittedTags[0].value, "已提交智能生成");
+  assert.strictEqual(submittedTags[0].tone, "success");
   assert.strictEqual(publishExtras.appendPublishReceiptNote("上传成功", "章节：已开启"), "上传成功（章节：已开启）");
   assert.strictEqual(
     publishExtras.appendPublishReceiptNote("上传成功（章节：已开启）", "章节：已开启"),
@@ -807,6 +1003,153 @@ module.exports = {
     assert.strictEqual(opener.clickCount, 1);
     assert.strictEqual(res.status, "enabled");
     assert.strictEqual(res.receiptText, "章节：已开启");
+  })();
+
+  // 4e. 点「章节要点」后出现弹窗：点「智能生成」→ 点「×」→ 回执已提交，不点发布区
+  await quiet(async () => {
+    const body = new FakeElement("body");
+    let parts = null;
+    const opener = body.appendChild(
+      new FakeElement("button", {
+        text: "章节要点",
+        rect: box(20, 400, 88, 32),
+        onClick() {
+          parts = mountDyChapterModal(body, {
+            onGenerate(self) {
+              self.setAttribute("class", "semi-button semi-button-loading");
+              self.disabled = true;
+            },
+          });
+        },
+      })
+    );
+    const page = createFakePage(body);
+    const clicks = installChapterPointer(page, body);
+    const logs = [];
+    const prevLog = console.log;
+    console.log = (...a) => logs.push(a.join(" "));
+    let res;
+    try {
+      res = await dyMod.applyDyAiChapters(page, { data: { pt: "抖音" }, timeouts: fastTimeouts });
+    } finally {
+      console.log = prevLog;
+    }
+    assert.ok(parts, "点章节入口后应出现章节弹窗");
+    assert.strictEqual(opener.clickCount, 1);
+    assert.strictEqual(parts.generate.clickCount, 1);
+    assert.strictEqual(parts.closeBtn.clickCount, 1);
+    assert.strictEqual(parts.cancelBtn.clickCount, 0);
+    assert.strictEqual(res.status, "submitted");
+    assert.strictEqual(res.receiptText, "章节：已提交智能生成");
+    assert.strictEqual(parts.root.hidden, true);
+    assertNoPublishClicks(parts, clicks);
+    const joined = logs.join("\n");
+    assert.ok(joined.includes("[dy][ai-chapters]"));
+    assert.ok(joined.includes("智能生成"));
+    assert.ok(joined.includes("最终回执：章节：已提交智能生成"));
+  })();
+
+  // 4f. 「×」无效则退到「取消」，再退到 Esc；二次确认只点弹窗内的「开始生成」
+  await quiet(async () => {
+    const body = new FakeElement("body");
+    const parts = mountDyChapterModal(body, {
+      onClose() {},
+      onCancel() {},
+      onGenerate(_self, dialog) {
+        const ask = dialog.appendChild(
+          new FakeElement("div", {
+            attrs: { role: "alertdialog", class: "semi-modal" },
+            text: "开始为章节智能生成？",
+            rect: box(400, 240, 320, 160),
+          })
+        );
+        ask.appendChild(
+          new FakeElement("button", {
+            text: "开始生成",
+            rect: box(560, 340, 96, 32),
+            onClick() {
+              dialog.appendChild(
+                new FakeElement("div", {
+                  attrs: { class: "semi-toast", role: "status" },
+                  text: "生成中",
+                  rect: box(480, 180, 120, 28),
+                })
+              );
+              ask.hidden = true;
+            },
+          })
+        );
+      },
+    });
+    const page = createFakePage(body);
+    const clicks = installChapterPointer(page, body);
+    page._onEscape = () => {
+      parts.root.hidden = true;
+    };
+    const res = await dyMod.applyDyAiChapters(page, { data: { pt: "抖音" }, timeouts: fastTimeouts });
+    assert.strictEqual(parts.closeBtn.clickCount, 1);
+    assert.strictEqual(parts.cancelBtn.clickCount, 1);
+    assert.ok(page._keys.includes("Escape"));
+    assert.strictEqual(res.status, "submitted");
+    assert.strictEqual(res.closeMethod, "escape");
+    assert.ok(clicks.some((c) => c.hit.includes("开始生成")), "应点弹窗内的开始生成");
+    assertNoPublishClicks(parts, clicks);
+  })();
+
+  // 4g. 弹窗里没有可点的「智能生成」：关掉弹窗，回执失败，不抛错
+  await quiet(async () => {
+    global.__s18ShotCalls = [];
+    const body = new FakeElement("body");
+    const parts = mountDyChapterModal(body, { omitGenerate: true });
+    const page = createFakePage(body);
+    const clicks = installChapterPointer(page, body);
+    const res = await dyMod.applyDyAiChapters(page, { data: { pt: "抖音" }, timeouts: fastTimeouts });
+    assert.strictEqual(res.status, "failed");
+    assert.strictEqual(res.receiptText, "章节：失败");
+    assert.strictEqual(parts.root.hidden, true);
+    assert.strictEqual(parts.closeBtn.clickCount, 1);
+    assert.ok(global.__s18ShotCalls.length >= 1, "失败应留诊断截图");
+    assertNoPublishClicks(parts, clicks);
+  })();
+
+  // 4h. 弹窗关不掉：发布前闸门抛明确错误，且不进入 clickDyPublish
+  await quiet(async () => {
+    global.__s18ShotCalls = [];
+    const body = new FakeElement("body");
+    const parts = mountDyChapterModal(body, { onClose() {}, onCancel() {} });
+    const page = createFakePage(body);
+    const clicks = installChapterPointer(page, body);
+    page._onEscape = () => {};
+    await assert.rejects(
+      () => dyMod.clickDyPublishAfterGate(page, false, { data: { pt: "抖音" }, timeouts: fastTimeouts }),
+      (err) => {
+        assert.strictEqual(err.message, dyMod.DY_CHAPTER_MODAL_BLOCKING_MESSAGE);
+        assert.strictEqual(err.message, "章节弹窗未能关闭，未点击发布");
+        assert.strictEqual(err.noRetry, undefined);
+        return true;
+      }
+    );
+    assert.strictEqual(parts.publishBtn.clickCount, 0);
+    assert.ok(!page._waits.includes("#popover-tip-container"), "clickDyPublish 不应被调用");
+    assert.ok(global.__s18ShotCalls.length >= 1);
+    assertNoPublishClicks(parts, clicks);
+  })();
+
+  // 4i. 没有章节弹窗时，闸门不拦截，发布按钮会被点到
+  await quiet(async () => {
+    const body = new FakeElement("body");
+    const publishBtn = body.appendChild(
+      new FakeElement("button", {
+        attrs: { id: "popover-tip-container" },
+        text: "发布",
+        rect: box(20, 20, 80, 32),
+      })
+    );
+    const page = createFakePage(body);
+    installChapterPointer(page, body);
+    await dyMod.clickDyPublishAfterGate(page, false, { data: { pt: "抖音" }, timeouts: fastTimeouts });
+    assert.strictEqual(publishBtn.clickCount, 1);
+    assert.ok(page._waits.includes("#popover-tip-container"));
   })();
 
   // ================================================================

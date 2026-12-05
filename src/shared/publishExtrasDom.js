@@ -1826,10 +1826,429 @@ export async function dumpExtrasDiagnostics(
 }
 
 /**
+ * 抖音「章节要点」弹窗探针（仅 dy.js 调用，快手/小红书不走这里）。
+ * 传入 page.evaluate，必须自包含且为 ES5。
+ *
+ * action:
+ * - inspect：是否还有可见章节弹窗，或会挡住发布的 dy-creator-content-modal-wrap
+ * - locate_generate：弹窗内文本精确等于「智能生成」的可见按钮中心点
+ * - locate_confirm：章节弹窗或其子确认框内的「确定 / 开始生成」等，排除发布区按钮
+ * - observe：按钮 loading/禁用、或「生成中」类文案 / toast
+ * - locate_close：弹窗内关闭图标
+ * - locate_cancel：弹窗内「取消」
+ */
+export function runDyChapterModalDomAction(payload) {
+  var action = String((payload && payload.action) || "");
+  var cfg = (payload && payload.cfg) || {};
+  var submitSelectors = Array.isArray(cfg.submitSelectors) ? cfg.submitSelectors : [];
+  var submitTextsRaw = Array.isArray(cfg.submitTexts) ? cfg.submitTexts : [];
+  var docRef = typeof document !== "undefined" ? document : null;
+
+  var norm = function (t) {
+    return String(t == null ? "" : t)
+      .replace(/[\uFEFF\u200B\u200C\u200D]/g, "")
+      .replace(/\s+/g, "")
+      .trim();
+  };
+  var getText = function (node) {
+    if (!node) return "";
+    if (node.textContent != null) return String(node.textContent);
+    if (node.innerText != null) return String(node.innerText);
+    return "";
+  };
+  var getClass = function (node) {
+    if (!node) return "";
+    if (typeof node.getAttribute === "function") {
+      var c = node.getAttribute("class");
+      if (c != null) return String(c);
+    }
+    return typeof node.className === "string" ? node.className : "";
+  };
+  var classHas = function (node, needle) {
+    return getClass(node).toLowerCase().indexOf(String(needle).toLowerCase()) !== -1;
+  };
+  var matchesSelector = function (node, selector) {
+    if (!node || typeof node.matches !== "function" || !selector) return false;
+    try {
+      return node.matches(selector);
+    } catch (e) {
+      return false;
+    }
+  };
+  var queryAll = function (container, selector) {
+    if (!container || typeof container.querySelectorAll !== "function") return [];
+    try {
+      return container.querySelectorAll(selector);
+    } catch (e) {
+      return [];
+    }
+  };
+
+  var submitTextSet = {};
+  for (var sti = 0; sti < submitTextsRaw.length; sti++) {
+    var stN = norm(submitTextsRaw[sti]);
+    if (stN) submitTextSet[stN] = true;
+  }
+
+  var isShown = function (el) {
+    if (!el || el.isConnected === false) return false;
+    var node = el;
+    while (node && node.nodeType === 1) {
+      if (node.hidden === true) return false;
+      if (typeof node.getAttribute === "function") {
+        if (node.getAttribute("hidden") !== null) return false;
+        if (node.getAttribute("aria-hidden") === "true") return false;
+      }
+      if (typeof getComputedStyle === "function") {
+        try {
+          var style = getComputedStyle(node);
+          if (
+            style &&
+            (style.display === "none" ||
+              style.visibility === "hidden" ||
+              String(style.opacity) === "0")
+          ) {
+            return false;
+          }
+        } catch (e1) {}
+      }
+      node = node.parentElement;
+    }
+    if (typeof el.getBoundingClientRect === "function") {
+      var rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return false;
+    }
+    return true;
+  };
+
+  var hasShownDialog = function (el) {
+    if (!el) return false;
+    if (isShown(el)) return true;
+    var nodes = queryAll(
+      el,
+      ".dy-creator-content-modal-wrap, [role='dialog'], .semi-modal, .semi-modal-content"
+    );
+    for (var i = 0; i < nodes.length; i++) {
+      if (isShown(nodes[i])) return true;
+    }
+    return false;
+  };
+
+  var isPublishArea = function (el) {
+    var node = el;
+    for (var depth = 0; node && depth <= 8; depth++) {
+      if (
+        node === docRef ||
+        (docRef && (node === docRef.body || node === docRef.documentElement))
+      ) {
+        break;
+      }
+      if (node.nodeType === 1) {
+        for (var si = 0; si < submitSelectors.length; si++) {
+          if (matchesSelector(node, submitSelectors[si])) return true;
+        }
+        var tag = String(node.tagName || "").toUpperCase();
+        if (tag === "BUTTON" || tag === "INPUT") {
+          var tp = "";
+          if (typeof node.getAttribute === "function") {
+            tp = String(node.getAttribute("type") || "").toLowerCase();
+          }
+          if (tp === "submit" || tp === "reset") return true;
+        }
+        var tNorm = norm(getText(node));
+        // 「取消」是章节弹窗自己的关闭按钮，不把它当成发布区
+        if (tNorm && tNorm !== "取消" && submitTextSet[tNorm]) return true;
+        if (typeof node.getAttribute === "function") {
+          var al = norm(node.getAttribute("aria-label"));
+          if (al && al !== "取消" && submitTextSet[al]) return true;
+        }
+      }
+      node = node.parentElement;
+    }
+    return false;
+  };
+
+  var isDisabled = function (el) {
+    if (!el) return false;
+    if (el.disabled === true) return true;
+    if (typeof el.getAttribute === "function") {
+      if (el.getAttribute("disabled") !== null) return true;
+      if (el.getAttribute("aria-disabled") === "true") return true;
+      if (el.getAttribute("aria-busy") === "true") return true;
+    }
+    var cls = getClass(el);
+    if (
+      /(^|\s)(disabled|is-disabled|semi-button-disabled|semi-button-loading)(\s|$)/.test(
+        cls
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  var centerOf = function (el) {
+    if (!el) return null;
+    if (typeof el.scrollIntoView === "function") {
+      try {
+        el.scrollIntoView({ block: "center", inline: "center" });
+      } catch (e2) {}
+    }
+    if (!isShown(el)) return null;
+    var rect = el.getBoundingClientRect();
+    var left = rect.left != null ? rect.left : rect.x || 0;
+    var top = rect.top != null ? rect.top : rect.y || 0;
+    var w = rect.width || 0;
+    var h = rect.height || 0;
+    if (!(w > 0) || !(h > 0)) return null;
+    var x = left + w / 2;
+    var y = top + h / 2;
+    if (!isFinite(x) || !isFinite(y)) return null;
+    if (x === 0 && y === 0) return null;
+    return { x: x, y: y, w: w, h: h };
+  };
+
+  var textHasTitle = function (el) {
+    return norm(getText(el)).indexOf("章节要点") !== -1;
+  };
+
+  var collectChapterNodes = function () {
+    if (!docRef) return [];
+    var selectors = ["[class*='chapter-modal']", "[class*='ChapterModal']"];
+    var list = [];
+    for (var si = 0; si < selectors.length; si++) {
+      var nodes = queryAll(docRef, selectors[si]);
+      for (var i = 0; i < nodes.length; i++) {
+        if (list.indexOf(nodes[i]) === -1 && classHas(nodes[i], "chapter-modal")) {
+          list.push(nodes[i]);
+        }
+      }
+    }
+    var outer = [];
+    for (var j = 0; j < list.length; j++) {
+      var nested = false;
+      for (var k = 0; k < list.length; k++) {
+        if (j !== k && typeof list[k].contains === "function" && list[k].contains(list[j])) {
+          nested = true;
+          break;
+        }
+      }
+      if (!nested) outer.push(list[j]);
+    }
+    return outer;
+  };
+
+  var findPrimaryRoot = function () {
+    if (!docRef) return null;
+    var chapters = collectChapterNodes();
+    var chapter = null;
+    for (var i = 0; i < chapters.length; i++) {
+      if (hasShownDialog(chapters[i])) chapter = chapters[i];
+    }
+    if (chapter) return { el: chapter, kind: "chapter-modal" };
+
+    var titled = queryAll(docRef, "[role='dialog'], .semi-modal, .dy-creator-content-modal-wrap");
+    var titleEl = null;
+    for (var ti = 0; ti < titled.length; ti++) {
+      if (isShown(titled[ti]) && textHasTitle(titled[ti])) titleEl = titled[ti];
+    }
+    if (titleEl) return { el: titleEl, kind: "title" };
+
+    var wraps = queryAll(docRef, ".dy-creator-content-modal-wrap");
+    var wrap = null;
+    for (var wi = 0; wi < wraps.length; wi++) {
+      if (isShown(wraps[wi])) wrap = wraps[wi];
+    }
+    if (wrap) return { el: wrap, kind: "modal-wrap" };
+    return null;
+  };
+
+  var pointResult = function (el, extra) {
+    var pt = centerOf(el);
+    if (!pt) return { ok: false, reason: "not_visible" };
+    var out = {
+      ok: true,
+      x: pt.x,
+      y: pt.y,
+      w: pt.w,
+      h: pt.h,
+    };
+    if (extra) {
+      for (var key in extra) {
+        if (Object.prototype.hasOwnProperty.call(extra, key)) out[key] = extra[key];
+      }
+    }
+    return out;
+  };
+
+  var buttonsIn = function (container) {
+    return queryAll(container, "button, [role='button']");
+  };
+
+  if (!docRef) return { open: false, ok: false, reason: "no_document" };
+
+  var primary = findPrimaryRoot();
+
+  if (action === "inspect") {
+    if (!primary) return { open: false, kind: "", reason: "none" };
+    return {
+      open: true,
+      kind: primary.kind,
+      reason: primary.kind,
+      title: textHasTitle(primary.el),
+    };
+  }
+
+  if (action === "locate_generate") {
+    if (!primary) return { ok: false, reason: "no_modal" };
+    var genButtons = buttonsIn(primary.el);
+    var disabledHit = false;
+    for (var gi = 0; gi < genButtons.length; gi++) {
+      var gb = genButtons[gi];
+      if (norm(getText(gb)) !== "智能生成") continue;
+      if (isPublishArea(gb)) return { ok: false, reason: "publish_area" };
+      if (!isShown(gb)) continue;
+      if (isDisabled(gb)) {
+        disabledHit = true;
+        continue;
+      }
+      var got = pointResult(gb, { text: "智能生成" });
+      if (got.ok) return got;
+    }
+    return { ok: false, reason: disabledHit ? "disabled" : "not_found" };
+  }
+
+  if (action === "locate_confirm") {
+    if (!primary) return { ok: false, reason: "no_modal" };
+    var confirmExact = {
+      确定: true,
+      开始生成: true,
+      确认生成: true,
+      立即生成: true,
+    };
+    var pools = [primary.el];
+    var dialogs = queryAll(docRef, "[role='dialog'], [role='alertdialog'], .semi-modal, .dy-creator-content-modal-wrap");
+    for (var di = 0; di < dialogs.length; di++) {
+      var dlg = dialogs[di];
+      if (!isShown(dlg)) continue;
+      if (dlg === primary.el) continue;
+      if (typeof primary.el.contains === "function" && primary.el.contains(dlg)) {
+        pools.push(dlg);
+        continue;
+      }
+      var dlgText = norm(getText(dlg));
+      if (dlgText.indexOf("章节") === -1 && dlgText.indexOf("生成") === -1) continue;
+      pools.push(dlg);
+    }
+    for (var pi = 0; pi < pools.length; pi++) {
+      var cand = buttonsIn(pools[pi]);
+      for (var bi = 0; bi < cand.length; bi++) {
+        var btn = cand[bi];
+        var bText = norm(getText(btn));
+        if (!confirmExact[bText]) continue;
+        if (!isShown(btn) || isDisabled(btn)) continue;
+        if (isPublishArea(btn)) continue;
+        var confirmed = pointResult(btn, { text: bText });
+        if (confirmed.ok) return confirmed;
+      }
+    }
+    return { ok: false, reason: "no_confirm" };
+  }
+
+  if (action === "observe") {
+    var signals = [];
+    if (primary) {
+      var obsButtons = buttonsIn(primary.el);
+      for (var oi = 0; oi < obsButtons.length; oi++) {
+        var ob = obsButtons[oi];
+        if (norm(getText(ob)) !== "智能生成") continue;
+        if (!isShown(ob)) continue;
+        if (isDisabled(ob)) signals.push("button-busy");
+        if (classHas(ob, "loading") || classHas(ob, "semi-button-loading")) {
+          signals.push("button-loading");
+        }
+      }
+      var bodyText = norm(getText(primary.el));
+      if (bodyText.indexOf("生成中") !== -1) signals.push("text:生成中");
+      if (bodyText.indexOf("正在生成") !== -1) signals.push("text:正在生成");
+    }
+    var toasts = queryAll(
+      docRef,
+      ".semi-toast, [role='status'], [role='alert'], [class*='toast']"
+    );
+    for (var ti2 = 0; ti2 < toasts.length; ti2++) {
+      if (!isShown(toasts[ti2])) continue;
+      var toastText = norm(getText(toasts[ti2]));
+      if (!toastText) continue;
+      if (
+        toastText.indexOf("生成中") !== -1 ||
+        toastText.indexOf("正在生成") !== -1 ||
+        toastText.indexOf("已提交") !== -1
+      ) {
+        signals.push("toast:" + toastText.slice(0, 24));
+      }
+    }
+    return {
+      changed: signals.length > 0,
+      detail: signals.join(","),
+    };
+  }
+
+  if (action === "locate_close") {
+    if (!primary) return { ok: false, reason: "no_modal" };
+    var closeSelectors = [
+      ".semi-modal-close",
+      ".dy-creator-content-modal-close",
+      "[class*='modal-close']",
+      "[class*='dialog-close']",
+      "[aria-label='关闭']",
+      "[aria-label='close']",
+      "[aria-label='Close']",
+      "[class*='icon-close']",
+    ];
+    for (var ci = 0; ci < closeSelectors.length; ci++) {
+      var closes = queryAll(primary.el, closeSelectors[ci]);
+      for (var cj = 0; cj < closes.length; cj++) {
+        var closeEl = closes[cj];
+        if (!isShown(closeEl) || isPublishArea(closeEl)) continue;
+        var closePt = pointResult(closeEl, { via: closeSelectors[ci] });
+        if (closePt.ok) return closePt;
+      }
+    }
+    var iconButtons = buttonsIn(primary.el);
+    for (var ib = 0; ib < iconButtons.length; ib++) {
+      var ibText = norm(getText(iconButtons[ib]));
+      if (ibText !== "×" && ibText !== "✕") continue;
+      if (!isShown(iconButtons[ib]) || isPublishArea(iconButtons[ib])) continue;
+      var ibPt = pointResult(iconButtons[ib], { via: "text-x" });
+      if (ibPt.ok) return ibPt;
+    }
+    return { ok: false, reason: "no_close" };
+  }
+
+  if (action === "locate_cancel") {
+    if (!primary) return { ok: false, reason: "no_modal" };
+    var cancelButtons = buttonsIn(primary.el);
+    for (var ca = 0; ca < cancelButtons.length; ca++) {
+      if (norm(getText(cancelButtons[ca])) !== "取消") continue;
+      if (!isShown(cancelButtons[ca]) || isDisabled(cancelButtons[ca])) continue;
+      if (isPublishArea(cancelButtons[ca])) continue;
+      var cancelPt = pointResult(cancelButtons[ca], { text: "取消" });
+      if (cancelPt.ok) return cancelPt;
+    }
+    return { ok: false, reason: "no_cancel" };
+  }
+
+  return { open: false, ok: false, reason: "unknown_action:" + action };
+}
+
+/**
  * 通用 AI 自动章节执行流程（抖音 / 快手 / 小红书共用）：
  * - 找不到入口 / 短视频不支持 / 开关置灰：打印诊断日志与截图，告警继续发布（不中止），回执「章节：不支持」
  * - 点选后回读未选中：重试一次；仍失败则打印诊断与截图、告警继续发布，回执「章节：失败」
  * - 成功或已开启：回执「章节：已开启」
+ * - 可选 afterInteraction：仅抖音传入。点章节入口或开关后若已出现章节弹窗，由调用方接管并返回回执；
+ *   不传时快手/小红书行为与原来一致。
  */
 export async function executeAiChaptersFlow(
   page,
@@ -1841,6 +2260,7 @@ export async function executeAiChaptersFlow(
     window,
     captureScreenshot,
     timeouts = {},
+    afterInteraction,
   }
 ) {
   const afterClickDelayMs =
@@ -1885,6 +2305,10 @@ export async function executeAiChaptersFlow(
       });
       if (openRes && openRes.ok) {
         await waitExtrasMs(page, afterClickDelayMs);
+        if (typeof afterInteraction === "function") {
+          const intercepted = await afterInteraction("after-opener");
+          if (intercepted && intercepted.status) return intercepted;
+        }
         inspected = await page.evaluate(runAiChaptersDomAction, {
           action: "inspect",
           token,
@@ -1946,6 +2370,10 @@ export async function executeAiChaptersFlow(
           .catch(() => null);
         if (confirmRes && confirmRes.confirmed) {
           await waitExtrasMs(page, afterClickDelayMs);
+        }
+        if (typeof afterInteraction === "function") {
+          const intercepted = await afterInteraction("after-toggle");
+          if (intercepted && intercepted.status) return intercepted;
         }
 
         const deadline = Date.now() + Math.max(0, readbackTimeoutMs);
