@@ -2290,7 +2290,12 @@ function registerDataStatsIpc(options = {}) {
       if (!win) return { ok: false, message: "窗口已关闭" };
 
       // 先弹保存对话框，用户取消则不读任何数据
-      const defaultName = buildDefaultExportFileName(effectiveFrom, effectiveTo, validGroup);
+      const defaultName = buildDefaultExportFileName(
+        effectiveFrom,
+        effectiveTo,
+        validGroup,
+        Date.now()
+      );
       const result = await dialog.showSaveDialog(win, {
         title: "导出作品数据 Excel",
         defaultPath: path.join(app.getPath("documents"), defaultName),

@@ -1166,9 +1166,13 @@ async function main() {
         { from: "2026-11-10", to: "2026-11-14" }
       );
       assert.deepStrictEqual(cancelWithRange, { ok: false, canceled: true });
+      assert.match(
+        path.basename(saveDialogCalls[saveDialogCalls.length - 1].opts.defaultPath),
+        /^MatrixMedia-作品数据-2026-11-10_2026-11-14_导出\d{8}-\d{6}\.xlsx$/
+      );
       assert.strictEqual(
-        saveDialogCalls[saveDialogCalls.length - 1].opts.defaultPath,
-        path.join(docsDir, "MatrixMedia-作品数据-2026-11-10_2026-11-14.xlsx")
+        path.dirname(saveDialogCalls[saveDialogCalls.length - 1].opts.defaultPath),
+        docsDir
       );
 
       const cancelNoRange = await spyExport(
@@ -1219,9 +1223,9 @@ async function main() {
     assert.strictEqual(okRes.to, "2026-11-14");
     assert.strictEqual(okRes.counts.accounts, 4);
     assert.strictEqual(okRes.counts.works, 5);
-    assert.strictEqual(
-      saveDialogCalls[saveDialogCalls.length - 1].opts.defaultPath,
-      path.join(docsDir, buildDefaultExportFileName("", ""))
+    assert.match(
+      path.basename(saveDialogCalls[saveDialogCalls.length - 1].opts.defaultPath),
+      /^MatrixMedia-作品数据_导出\d{8}-\d{6}\.xlsx$/
     );
     assert.deepStrictEqual(xlsx.readFile(ipcOutFile).SheetNames, expectedFullSheetOrder);
 
@@ -2702,6 +2706,15 @@ async function main() {
       // S6-r4#8(testS6r4DefaultExportFileNameWithoutDates):
       // 未手动调整区间的默认导出保存框建议文件名不带日期（MatrixMedia-作品数据.xlsx），显式区间仍带日期
       assert.strictEqual(buildDefaultExportFileName("", ""), "MatrixMedia-作品数据.xlsx");
+      // 传导出时间（毫秒）时追加 UTC+8 时间戳：2026-12-05T14:03:09Z → 20261205-220309
+      assert.strictEqual(
+        buildDefaultExportFileName("2026-11-01", "2026-11-18", "", Date.UTC(2026, 11, 5, 14, 3, 9)),
+        "MatrixMedia-作品数据-2026-11-01_2026-11-18_导出20261205-220309.xlsx"
+      );
+      assert.strictEqual(
+        buildDefaultExportFileName("", "", "赛博老司机", Date.UTC(2026, 11, 31, 16, 0, 0)),
+        "MatrixMedia-作品数据-赛博老司机_导出20270101-000000.xlsx"
+      );
       assert.strictEqual(buildDefaultExportFileName(undefined, undefined), "MatrixMedia-作品数据.xlsx");
       assert.strictEqual(
         buildDefaultExportFileName("2026-11-01", "2026-11-18"),
@@ -2743,8 +2756,8 @@ async function main() {
         const defSuggestedPath = saveDialogCalls[saveDialogCalls.length - 1].opts.defaultPath;
         assert.strictEqual(
           path.basename(defSuggestedPath),
-          "MatrixMedia-作品数据.xlsx",
-          `S6-r4#8(testS6r4DefaultExportFileNameWithoutDates): 默认导出保存框建议文件名不得带系统日期，实际 ${path.basename(defSuggestedPath)}`
+          "MatrixMedia-作品数据_导出20261119-100000.xlsx",
+          `S6-r4#8(testS6r4DefaultExportFileNameWithoutDates): 默认导出不带数据区间，只带「_导出」时间戳（12-05 用户要求防同名），实际 ${path.basename(defSuggestedPath)}`
         );
         const defWb = xlsx.readFile(r4ExportOut);
         const metaRows = xlsx.utils.sheet_to_json(defWb.Sheets["导出信息"], { header: 1 });
@@ -2758,9 +2771,9 @@ async function main() {
         );
         assert.strictEqual(expRes.ok, true);
         const expSuggestedPath = saveDialogCalls[saveDialogCalls.length - 1].opts.defaultPath;
-        assert.strictEqual(
+        assert.match(
           path.basename(expSuggestedPath),
-          "MatrixMedia-作品数据-2026-11-01_2026-11-18.xlsx",
+          /^MatrixMedia-作品数据-2026-11-01_2026-11-18_导出\d{8}-\d{6}\.xlsx$/,
           "S6-r4#8: 显式区间导出保存框建议文件名仍须带日期"
         );
       } finally {

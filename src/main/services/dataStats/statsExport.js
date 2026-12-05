@@ -1971,7 +1971,24 @@ function assertExportRangeNotAllFuture(from, to, nowVal = Date.now()) {
   };
 }
 
-function buildDefaultExportFileName(from, to, group) {
+/** 导出时间戳（UTC+8）：YYYYMMDD-HHmmss，用于保存框建议文件名，避免每次同名覆盖 */
+function formatExportStamp(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return "";
+  const d = new Date(n + 8 * 3600 * 1000);
+  const p2 = (v) => String(v).padStart(2, "0");
+  return `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}-${p2(
+    d.getUTCHours()
+  )}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}`;
+}
+
+/**
+ * 保存框建议文件名。传 exportedAt（毫秒时间戳）时在末尾加「_导出YYYYMMDD-HHmmss」（UTC+8），
+ * 不传时保持旧格式（供只关心区间部分的调用方与测试）。
+ */
+function buildDefaultExportFileName(from, to, group, exportedAt) {
+  const stamp = exportedAt === undefined ? "" : formatExportStamp(exportedAt);
+  const suffix = stamp ? `_导出${stamp}` : "";
   const f = typeof from === "string" ? from.trim() : "";
   const t = typeof to === "string" ? to.trim() : "";
   const rawGroup = typeof group === "string" ? group.trim() : "";
@@ -1985,16 +2002,16 @@ function buildDefaultExportFileName(from, to, group) {
     : "";
   const prefix = safeGroup ? `MatrixMedia-作品数据-${safeGroup}` : "MatrixMedia-作品数据";
   if (f && t) {
-    return `${prefix}-${f}_${t}.xlsx`;
+    return `${prefix}-${f}_${t}${suffix}.xlsx`;
   }
   if (!f && t) {
     const resolvedFrom = shiftDateStr(t, -DEFAULT_RANGE_DAYS);
-    return `${prefix}-${resolvedFrom}_${t}.xlsx`;
+    return `${prefix}-${resolvedFrom}_${t}${suffix}.xlsx`;
   }
   if (f && !t) {
-    return `${prefix}-${f}_起.xlsx`;
+    return `${prefix}-${f}_起${suffix}.xlsx`;
   }
-  return `${prefix}.xlsx`;
+  return `${prefix}${suffix}.xlsx`;
 }
 
 /**

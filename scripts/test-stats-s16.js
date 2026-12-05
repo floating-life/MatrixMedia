@@ -1220,9 +1220,11 @@ async function runTests() {
         const rExp = await exportXlsx(localEv, { from: "2026-11-01", to: "2026-11-20", group: G1 });
         assert.strictEqual(rExp.ok, true);
         assert.strictEqual(rExp.group, G1);
-        assert.strictEqual(
-          path.basename(saveDialogCalls[saveDialogCalls.length - 1].defaultPath),
-          `MatrixMedia-作品数据-${G1}-2026-11-01_2026-11-20.xlsx`
+        const suggested = path.basename(saveDialogCalls[saveDialogCalls.length - 1].defaultPath);
+        assert.ok(
+          suggested.startsWith(`MatrixMedia-作品数据-${G1}-2026-11-01_2026-11-20_导出`) &&
+            /_导出\d{8}-\d{6}\.xlsx$/.test(suggested),
+          suggested
         );
       } finally {
         Module._load = origLoad;
