@@ -98,6 +98,31 @@ function createPage({ rounds }) {
     assert.strictEqual(r.verified, true);
   }
 
+  // 6. shortTitle 与长描述并存时，凭 fallbackTitles 命中 description
+  {
+    const workBoth = {
+      objectId: "o5",
+      createTime: Math.floor(NOW / 1000),
+      desc: {
+        shortTitle: [{ shortTitle: "虫洞一撑开就塌" }],
+        description: "科普动画安宝漫游记第1集：虫洞为什么一撑开就会塌？",
+      },
+    };
+    const page = createPage({ rounds: [{ items: [workBoth] }] });
+    const r1 = await verifySphPublishLanded(page, "虫洞一撑开就塌", { sinceMs: NOW, timeoutMs: 100 });
+    assert.strictEqual(r1.verified, true);
+    assert.strictEqual(r1.workId, "o5");
+
+    const r2 = await verifySphPublishLanded(page, "不匹配的短标题", {
+      sinceMs: NOW,
+      timeoutMs: 100,
+      intervalMs: 1,
+      fallbackTitles: ["科普动画安宝漫游记第1集"],
+    });
+    assert.strictEqual(r2.verified, true);
+    assert.strictEqual(r2.workId, "o5");
+  }
+
   console.log("test-sph-publish-verify passed");
 })().catch((e) => {
   console.error(e);

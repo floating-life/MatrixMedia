@@ -153,7 +153,7 @@ export const SPH_ORIGINAL_STATEMENT_SELECTORS = Object.freeze({
     ".declare-original-dialog",
   ],
   dialogKeywords: ["声明原创", "原创声明", "原创权益", "原创"],
-  ignoreDialogPatterns: ["将此次编辑保留", "编辑封面", "更换封面", "个人主页卡片"],
+  ignoreDialogPatterns: ["将此次编辑保留", "编辑封面", "更换封面", "个人主页卡片", "分享卡片"],
   agreementSelectors: [
     ".weui-desktop-dialog__bd .protocol-text",
     ".protocol-text",
@@ -274,7 +274,7 @@ export async function closeSphOriginalDialog(page) {
 }
 
 /**
- * 关闭视频号封面相关弹窗（编辑封面 / 编辑个人主页卡片 / 更换封面），点「取消」或右上角关闭，不点「确认」。
+ * 关闭视频号封面相关弹窗（编辑封面 / 编辑个人主页卡片 / 分享卡片 / 更换封面），点「取消」或右上角关闭，不点「确认」。
  * @returns {Promise<boolean>} 无可见封面弹窗返回 true
  */
 export async function closeSphCoverDialogs(page) {
@@ -282,7 +282,7 @@ export async function closeSphCoverDialogs(page) {
     "(function(act){" +
     "var app=document.querySelector('wujie-app.wujie_iframe');var root=app&&app.shadowRoot;if(!root)return 0;" +
     "function vis(el){var r=el.getBoundingClientRect();var s=getComputedStyle(el);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden';}" +
-    "var open=Array.prototype.filter.call(root.querySelectorAll('.weui-desktop-dialog'),function(d){return vis(d)&&/编辑封面|个人主页卡片|更换封面|上传封面/.test(d.textContent||'');});" +
+    "var open=Array.prototype.filter.call(root.querySelectorAll('.weui-desktop-dialog'),function(d){return vis(d)&&/编辑封面|个人主页卡片|分享卡片|更换封面|上传封面/.test(d.textContent||'');});" +
     "if(act!=='close')return open.length;" +
     "open.forEach(function(d){var btn=null;var bs=d.querySelectorAll('button,.weui-desktop-btn,[role=button]');" +
     "for(var i=0;i<bs.length;i++){if(String(bs[i].textContent||'').replace(/\\s+/g,'')==='取消'&&vis(bs[i])){btn=bs[i];break;}}" +
@@ -383,169 +383,854 @@ export async function verifySphDeclarations(
 }
 
 /**
- * 视频号自定义封面（探针实证配方）：
- * 点 .vertical-cover-wrap 槽位 → weui-desktop-dialog「编辑封面」→「上传封面」→
- * .single-cover-uploader-wrap 内隐藏 file input（accept=jpeg/jpg/png，勿传 webp）注入 →
- * 「确定」→ 校验 .cover-img-vertical 槽位 img src 变化 + 弹窗已关闭。
- * 封面为「个人主页和分享卡片(3:4)」——3:4 竖图（如 1080x1440）恰好匹配。
+ * 视频号竖版封面（3:4 个人主页卡片 / 竖屏视频合并单槽位「个人主页和分享卡片(3:4)」）选择器配置。
+ * 2026-12-08 真机核实：
+ * - 竖屏视频只有单槽位 .vertical-cover-wrap（文案「个人主页和分享卡片(3:4)」，无 .horizon-cover-wrap）
+ * - 横屏视频有双槽位：左 3:4「个人主页卡片」+ 右 4:3「分享卡片」(.horizon-cover-wrap)，
+ *   且横屏视频下左槽位 img 不一定带 .cover-img-vertical 类名，必须基于槽位自身标记读取 img/背景图。
  */
-async function uploadSphCustomCover(page, coverPath) {
-  if (!fs.existsSync(coverPath)) {
+export const SPH_VERTICAL_COVER_SELECTORS = Object.freeze({
+  wujieHost: "wujie-app.wujie_iframe",
+  horizontalSlotSelectors: [
+    ".horizon-cover-wrap",
+    ".horizontal-cover-wrap",
+    '[class*="horizon" i][class*="cover" i]',
+    '[class*="horizontal" i][class*="cover" i]',
+  ],
+  slotSelectors: [
+    ".vertical-cover-wrap",
+    ".portrait-cover-wrap",
+    '[class*="vertical" i][class*="cover" i]',
+    '[class*="portrait" i][class*="cover" i]',
+  ],
+  slotImgSelectors: [
+    ".cover-img-vertical",
+    ".vertical-cover-wrap img",
+    ".vertical-img-wrap img",
+    '[class*="vertical" i][class*="cover" i] img',
+  ],
+  slotTextKeywords: [
+    "个人主页和分享卡片",
+    "个人主页卡片",
+    "3:4",
+    "3：4",
+    "竖封面",
+    "竖版封面",
+  ],
+  dialogSelector: ".weui-desktop-dialog",
+  dialogKeywords: ["编辑封面", "个人主页卡片", "更换封面", "上传封面"],
+  uploadTabTexts: ["上传封面", "本地上传"],
+  fileInputSelectors: [
+    '.single-cover-uploader-wrap input[type="file"]',
+    '.weui-desktop-dialog input[type="file"]',
+  ],
+  confirmButtonTexts: ["确定", "确认"],
+});
+
+/**
+ * 探测视频号发表页当前封面槽位模式（单槽位竖屏 vs 双槽位横屏）。
+ * 纯自包含函数（不引用模块外部变量），可直接序列化到页面执行或用于 Node 单测。
+ *
+ * @param {ParentNode|null} root wujie shadowRoot（或测试用根容器）
+ * @param {typeof SPH_VERTICAL_COVER_SELECTORS} [vCfg]
+ * @param {typeof SPH_HORIZONTAL_COVER_SELECTORS} [hCfg]
+ */
+export function inspectSphCoverSlots(root, vCfg, hCfg) {
+  vCfg = vCfg || {};
+  hCfg = hCfg || {};
+  var empty = {
+    hasShadow: !!root,
+    mode: "none",
+    hasVerticalSlot: false,
+    hasHorizontalSlot: false,
+    isCombinedSingleSlot: false,
+    verticalStrategy: "",
+    horizontalStrategy: "",
+    verticalSrc: "",
+    horizontalSrc: "",
+  };
+  if (!root || typeof root.querySelectorAll !== "function") return empty;
+
+  function norm(t) {
+    return String(t || "").replace(/\s+/g, "").trim();
+  }
+  function isVisible(el) {
+    if (!el || typeof el.getBoundingClientRect !== "function") return false;
+    var r = el.getBoundingClientRect();
+    if (!r || r.width <= 20 || r.height <= 20) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        var st = getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+      } catch (e) {}
+    }
+    return true;
+  }
+  function isInsideDialog(el) {
+    var cur = el;
+    while (cur && cur !== root) {
+      var cls = typeof cur.className === "string" ? cur.className : "";
+      if (cls.indexOf("weui-desktop-dialog") !== -1) return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+  function isRelated(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    if (typeof a.contains === "function" && a.contains(b)) return true;
+    if (typeof b.contains === "function" && b.contains(a)) return true;
+    return false;
+  }
+  function safeAll(container, sel) {
+    if (!container || typeof container.querySelectorAll !== "function") return [];
+    try {
+      return Array.prototype.slice.call(container.querySelectorAll(sel));
+    } catch (e) {
+      return [];
+    }
+  }
+  function readBgUrl(el) {
+    if (!el) return "";
+    var bg = "";
+    if (typeof getComputedStyle === "function") {
+      try {
+        bg = String(getComputedStyle(el).backgroundImage || "");
+      } catch (e) {}
+    }
+    if (!bg && el.style && el.style.backgroundImage) {
+      bg = String(el.style.backgroundImage || "");
+    }
+    var m = bg.match(/url\((["']?)(.*?)\1\)/i);
+    var url = m && m[2] ? m[2].trim() : "";
+    if (!url || /^data:image\/svg/i.test(url)) return "";
+    return url;
+  }
+  function readSlotSrc(slot) {
+    if (!slot) return "";
+    var imgs = safeAll(slot, "img").filter(function (img) {
+      if (isInsideDialog(img)) return false;
+      var s = String(img.currentSrc || img.src || (img.getAttribute && img.getAttribute("src")) || "").trim();
+      if (!s || /^data:image\/svg/i.test(s)) return false;
+      var r = typeof img.getBoundingClientRect === "function" ? img.getBoundingClientRect() : null;
+      if (r && r.width > 0 && r.height > 0 && r.width < 24 && r.height < 24) return false;
+      return true;
+    });
+    if (imgs.length > 0) {
+      imgs.sort(function (a, b) {
+        var aCls = String(a.className || "");
+        var bCls = String(b.className || "");
+        var aCover = /cover-img|vertical-img|horizon-img|img-size/i.test(aCls) ? 0 : 1;
+        var bCover = /cover-img|vertical-img|horizon-img|img-size/i.test(bCls) ? 0 : 1;
+        if (aCover !== bCover) return aCover - bCover;
+        var aSrc = String(a.currentSrc || a.src || "");
+        var bSrc = String(b.currentSrc || b.src || "");
+        var aNet = /^(https?:|blob:)/i.test(aSrc) ? 0 : 1;
+        var bNet = /^(https?:|blob:)/i.test(bSrc) ? 0 : 1;
+        if (aNet !== bNet) return aNet - bNet;
+        var ra = typeof a.getBoundingClientRect === "function" ? a.getBoundingClientRect() : { width: 0, height: 0 };
+        var rb = typeof b.getBoundingClientRect === "function" ? b.getBoundingClientRect() : { width: 0, height: 0 };
+        return rb.width * rb.height - ra.width * ra.height;
+      });
+      var top = imgs[0];
+      return String(top.currentSrc || top.src || (top.getAttribute && top.getAttribute("src")) || "").trim();
+    }
+    var selfBg = readBgUrl(slot);
+    if (selfBg) return selfBg;
+    var nodes = safeAll(slot, "*");
+    for (var i = 0; i < nodes.length; i++) {
+      if (isInsideDialog(nodes[i])) continue;
+      var u = readBgUrl(nodes[i]);
+      if (u) return u;
+    }
+    return "";
+  }
+  function slotOwnText(slot) {
+    if (!slot) return "";
+    // 排除挂载在容器里的隐藏弹窗文本
+    var txt = "";
+    if (slot.children && slot.children.length > 0) {
+      for (var i = 0; i < slot.children.length; i++) {
+        if (!isInsideDialog(slot.children[i])) {
+          txt += " " + String(slot.children[i].textContent || "");
+        }
+      }
+    } else {
+      txt = String(slot.textContent || "");
+    }
+    return norm(txt);
+  }
+
+  var hSels = hCfg.slotSelectors || [
+    ".horizon-cover-wrap",
+    ".horizontal-cover-wrap",
+    '[class*="horizon" i][class*="cover" i]',
+    '[class*="horizontal" i][class*="cover" i]',
+    '[class*="cover" i][class*="4-3" i]',
+    '[class*="cover" i][class*="4_3" i]',
+  ];
+  var vSels = vCfg.slotSelectors || [
+    ".vertical-cover-wrap",
+    ".portrait-cover-wrap",
+    '[class*="vertical" i][class*="cover" i]',
+    '[class*="portrait" i][class*="cover" i]',
+  ];
+  var vKeywords = vCfg.slotTextKeywords || [
+    "个人主页和分享卡片",
+    "个人主页卡片",
+    "3:4",
+    "3：4",
+    "竖封面",
+    "竖版封面",
+  ];
+  var hKeywords = hCfg.slotTextKeywords || [
+    "4:3",
+    "4：3",
+    "横封面",
+    "横版封面",
+    "横屏封面",
+    "朋友圈",
+    "分享卡片",
+  ];
+
+  // 先定位显式横版槽位（4:3 分享卡片）
+  var hSlot = null;
+  var hStrategy = "";
+  for (var hi = 0; hi < hSels.length; hi++) {
+    var hCands = safeAll(root, hSels[hi]).filter(function (el) {
+      return isVisible(el) && !isInsideDialog(el);
+    });
+    if (hCands.length > 0) {
+      hSlot = hCands[0];
+      hStrategy = "selector:" + hSels[hi];
+      break;
+    }
+  }
+
+  // 定位竖版槽位（3:4 个人主页卡片 / 合并单槽位），绝不命中横版槽位
+  var vSlot = null;
+  var vStrategy = "";
+  for (var vi = 0; vi < vSels.length; vi++) {
+    var vCands = safeAll(root, vSels[vi]).filter(function (el) {
+      return isVisible(el) && !isInsideDialog(el) && !isRelated(el, hSlot);
+    });
+    if (vCands.length > 0) {
+      vSlot = vCands[0];
+      vStrategy = "selector:" + vSels[vi];
+      break;
+    }
+  }
+  if (!vSlot) {
+    var vKeyCands = safeAll(root, '[class*="cover"], .cover-preview-wrap > *').filter(function (el) {
+      if (!isVisible(el) || isInsideDialog(el) || isRelated(el, hSlot)) return false;
+      var t = slotOwnText(el);
+      if (!t || t.length > 50) return false;
+      if (/4[:：]3/.test(t) && !/3[:：]4/.test(t)) return false;
+      return vKeywords.some(function (kw) {
+        return t.indexOf(norm(kw)) !== -1;
+      });
+    });
+    if (vKeyCands.length > 0) {
+      vKeyCands.sort(function (a, b) {
+        var aImg = readSlotSrc(a) ? 0 : 1;
+        var bImg = readSlotSrc(b) ? 0 : 1;
+        if (aImg !== bImg) return aImg - bImg;
+        return slotOwnText(a).length - slotOwnText(b).length;
+      });
+      vSlot = vKeyCands[0];
+      vStrategy = "keyword";
+    }
+  }
+  // 横屏视频若左槽位改名，尝试在 .cover-preview-wrap 中取与横封面槽位并列的另一可见槽位
+  if (!vSlot && hSlot) {
+    var previews = safeAll(root, ".cover-preview-wrap");
+    for (var pi = 0; pi < previews.length && !vSlot; pi++) {
+      var kids = previews[pi].children ? Array.prototype.slice.call(previews[pi].children) : [];
+      for (var ki = 0; ki < kids.length; ki++) {
+        var kid = kids[ki];
+        if (!isVisible(kid) || isInsideDialog(kid) || isRelated(kid, hSlot)) continue;
+        if (readSlotSrc(kid) || /编辑|封面|主页|3[:：]4/.test(slotOwnText(kid))) {
+          vSlot = kid;
+          vStrategy = "sibling-of-horizon";
+          break;
+        }
+      }
+    }
+  }
+  // 兜底仅在没有横封面槽位时回落到 .cover-preview-wrap（避免横屏视频误点外层容器）
+  if (!vSlot && !hSlot) {
+    var singlePreview = safeAll(root, ".cover-preview-wrap").find(function (el) {
+      return isVisible(el) && !isInsideDialog(el);
+    });
+    if (singlePreview) {
+      vSlot = singlePreview;
+      vStrategy = "cover-preview-wrap";
+    }
+  }
+
+  // 若显式选择器没找到横版槽位，再按非竖版文案关键字探测（排除「个人主页和分享卡片(3:4)」合并槽位）
+  if (!hSlot) {
+    var hKeyCands = safeAll(root, '[class*="cover"], .cover-preview-wrap > *').filter(function (el) {
+      if (!isVisible(el) || isInsideDialog(el) || isRelated(el, vSlot)) return false;
+      var t = slotOwnText(el);
+      if (!t || t.length > 40) return false;
+      if (/个人主页.*分享卡片|3[:：]4/.test(t)) return false;
+      return hKeywords.some(function (kw) {
+        return t.indexOf(norm(kw)) !== -1;
+      });
+    });
+    if (hKeyCands.length > 0) {
+      hKeyCands.sort(function (a, b) {
+        var aImg = readSlotSrc(a) ? 0 : 1;
+        var bImg = readSlotSrc(b) ? 0 : 1;
+        if (aImg !== bImg) return aImg - bImg;
+        return slotOwnText(a).length - slotOwnText(b).length;
+      });
+      hSlot = hKeyCands[0];
+      hStrategy = "keyword";
+    }
+  }
+
+  var vText = vSlot ? slotOwnText(vSlot) : "";
+  var isCombinedSingleSlot = Boolean(
+    vSlot && !hSlot && (/个人主页和分享卡片/.test(vText) || /3[:：]4/.test(vText) || !hSlot)
+  );
+  return {
+    hasShadow: true,
+    mode: hSlot ? "dual" : vSlot ? "single" : "none",
+    hasVerticalSlot: !!vSlot,
+    hasHorizontalSlot: !!hSlot,
+    isCombinedSingleSlot: isCombinedSingleSlot,
+    verticalStrategy: vStrategy,
+    horizontalStrategy: hStrategy,
+    verticalSrc: readSlotSrc(vSlot),
+    horizontalSrc: readSlotSrc(hSlot),
+  };
+}
+
+export async function detectSphCoverSlots(page, { timeoutMs = 5000, intervalMs = 500 } = {}) {
+  const evalFn = new Function(
+    "vCfg",
+    "hCfg",
+    "var inspect = (" +
+      inspectSphCoverSlots.toString() +
+      ");\n" +
+      "var app = document.querySelector((vCfg && vCfg.wujieHost) || 'wujie-app.wujie_iframe');\n" +
+      "var root = app && app.shadowRoot;\n" +
+      "return inspect(root, vCfg, hCfg);"
+  );
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let last = {
+    hasShadow: false,
+    mode: "none",
+    hasVerticalSlot: false,
+    hasHorizontalSlot: false,
+    isCombinedSingleSlot: false,
+    verticalStrategy: "",
+    horizontalStrategy: "",
+    verticalSrc: "",
+    horizontalSrc: "",
+  };
+  do {
+    try {
+      const res = await page.evaluate(
+        evalFn,
+        SPH_VERTICAL_COVER_SELECTORS,
+        SPH_HORIZONTAL_COVER_SELECTORS
+      );
+      if (res) last = res;
+      if (last.hasVerticalSlot || last.hasHorizontalSlot) return last;
+    } catch (_) {
+      /* 页面渲染中，重试 */
+    }
+    if (Date.now() < deadline) {
+      await page.waitForTimeout(intervalMs).catch(() => {});
+    }
+  } while (Date.now() < deadline);
+  return last;
+}
+
+/**
+ * 视频号自定义竖版封面（3:4，1080×1440）：
+ * - 竖屏视频：点唯一槽位 .vertical-cover-wrap「个人主页和分享卡片(3:4)」
+ * - 横屏视频：点左侧 3:4 槽位「个人主页卡片」（排除 .horizon-cover-wrap）
+ * 通过 data-mm-sph-cover-v-slot 标记点击槽位并从该槽位读取 img / 背景图 src（不再硬编码 .cover-img-vertical），
+ * 在当前可见封面弹窗内定位 file input 注入并点「确定/确认」，轮询至弹窗关闭且槽位 src 变化。
+ */
+export async function uploadSphCustomCover(
+  page,
+  coverPath,
+  {
+    data,
+    window,
+    alreadyNormalized = false,
+    waitAfterUploadMs = 5000,
+    pollTimeoutMs = 20000,
+  } = {}
+) {
+  if (!coverPath || !fs.existsSync(coverPath)) {
     throw new Error(`封面文件不存在: ${coverPath}`);
   }
   // 封面归一：视频号 file input 只收 jpeg/jpg/png，非 3:4 源图居中裁切成
   // 1080×1440 jpg（失败回退原图，不阻断发布）
-  coverPath =
-    typeof coverCompat.normalizeCoverForUpload === "function"
-      ? await coverCompat.normalizeCoverForUpload(coverPath)
-      : coverPath;
+  const effectivePath = alreadyNormalized
+    ? coverPath
+    : typeof coverCompat.normalizeCoverForUpload === "function"
+    ? await coverCompat.normalizeCoverForUpload(coverPath)
+    : coverPath;
 
-  const srcBefore = await page.evaluate(() => {
-    const app = document.querySelector("wujie-app.wujie_iframe");
-    const root = app && app.shadowRoot;
-    const img = root && root.querySelector(".cover-img-vertical");
-    return img ? img.src : "";
-  });
+  const slotAttr = "data-mm-sph-cover-v-slot";
+  const slotToken = `sph-cv-${Date.now()}`;
+  let stage = "定位竖封面槽位";
 
-  const opened = await page.evaluate(() => {
-    const app = document.querySelector("wujie-app.wujie_iframe");
-    const root = app && app.shadowRoot;
-    if (!root) return false;
-    const slot =
-      root.querySelector(".vertical-cover-wrap") ||
-      root.querySelector(".cover-preview-wrap");
-    if (!slot) return false;
-    slot.click();
-    return true;
-  });
-  if (!opened) throw new Error("未找到视频号封面编辑入口（.vertical-cover-wrap）");
+  try {
+    const locateRes = await page.evaluate(
+      (vCfg, attr, token) => {
+        const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+        const app = document.querySelector(vCfg.wujieHost);
+        const root = app && app.shadowRoot;
+        if (!root) return { ok: false, reason: "no-shadow" };
 
-  // 等「编辑封面」弹窗可见
-  await page.waitForFunction(
-    () => {
-      const app = document.querySelector("wujie-app.wujie_iframe");
-      const root = app && app.shadowRoot;
-      if (!root) return false;
-      for (const d of root.querySelectorAll(".weui-desktop-dialog")) {
-        const t = (d.textContent || "").replace(/\s+/g, "");
-        const r = d.getBoundingClientRect();
-        if (/编辑封面|个人主页卡片|更换封面/.test(t) && r.width > 0) return true;
-      }
-      return false;
-    },
-    { timeout: 15000 }
-  );
-  await page.waitForTimeout(1200);
+        const isVisible = (el) => {
+          if (!el || typeof el.getBoundingClientRect !== "function") return false;
+          const r = el.getBoundingClientRect();
+          if (!r || r.width <= 20 || r.height <= 20) return false;
+          try {
+            const st = getComputedStyle(el);
+            if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+          } catch (_) {}
+          return true;
+        };
+        const isInsideDialog = (el) => {
+          let cur = el;
+          while (cur && cur !== root) {
+            if (String(cur.className || "").includes("weui-desktop-dialog")) return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        };
+        const isRelated = (a, b) => {
+          if (!a || !b) return false;
+          return a === b || a.contains(b) || b.contains(a);
+        };
+        const readBgUrl = (el) => {
+          if (!el) return "";
+          let bg = "";
+          try {
+            bg = String(getComputedStyle(el).backgroundImage || "");
+          } catch (_) {}
+          if (!bg && el.style && el.style.backgroundImage) {
+            bg = String(el.style.backgroundImage || "");
+          }
+          const m = bg.match(/url\((["']?)(.*?)\1\)/i);
+          const url = m && m[2] ? m[2].trim() : "";
+          return url && !/^data:image\/svg/i.test(url) ? url : "";
+        };
+        const readSlotSrc = (slot) => {
+          if (!slot) return "";
+          const imgs = Array.from(slot.querySelectorAll("img")).filter((img) => {
+            if (isInsideDialog(img)) return false;
+            const s = String(img.currentSrc || img.src || img.getAttribute("src") || "").trim();
+            if (!s || /^data:image\/svg/i.test(s)) return false;
+            const r = img.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.width < 24 && r.height < 24) return false;
+            return true;
+          });
+          if (imgs.length > 0) {
+            imgs.sort((a, b) => {
+              const aCover = /cover-img|vertical-img|horizon-img|img-size/i.test(a.className || "") ? 0 : 1;
+              const bCover = /cover-img|vertical-img|horizon-img|img-size/i.test(b.className || "") ? 0 : 1;
+              if (aCover !== bCover) return aCover - bCover;
+              const aNet = /^(https?:|blob:)/i.test(a.currentSrc || a.src || "") ? 0 : 1;
+              const bNet = /^(https?:|blob:)/i.test(b.currentSrc || b.src || "") ? 0 : 1;
+              if (aNet !== bNet) return aNet - bNet;
+              const ra = a.getBoundingClientRect();
+              const rb = b.getBoundingClientRect();
+              return rb.width * rb.height - ra.width * ra.height;
+            });
+            return String(imgs[0].currentSrc || imgs[0].src || imgs[0].getAttribute("src") || "").trim();
+          }
+          const selfBg = readBgUrl(slot);
+          if (selfBg) return selfBg;
+          for (const node of slot.querySelectorAll("*")) {
+            if (isInsideDialog(node)) continue;
+            const u = readBgUrl(node);
+            if (u) return u;
+          }
+          return "";
+        };
+        const slotOwnText = (slot) => {
+          if (!slot) return "";
+          if (slot.children && slot.children.length > 0) {
+            let txt = "";
+            for (const kid of slot.children) {
+              if (!isInsideDialog(kid)) txt += " " + String(kid.textContent || "");
+            }
+            return norm(txt);
+          }
+          return norm(slot.textContent);
+        };
 
-  // 切到「上传封面」
-  const tabbed = await page.evaluate(() => {
-    const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
-    const app = document.querySelector("wujie-app.wujie_iframe");
-    const root = app && app.shadowRoot;
-    if (!root) return false;
-    const dlg = [...root.querySelectorAll(".weui-desktop-dialog")].find(
-      (d) =>
-        /编辑封面|个人主页卡片|更换封面/.test(d.textContent || "") &&
-        d.getBoundingClientRect().width > 0
+        let horizonEl = null;
+        for (const hSel of vCfg.horizontalSlotSelectors || []) {
+          const found = Array.from(root.querySelectorAll(hSel)).find(
+            (el) => isVisible(el) && !isInsideDialog(el)
+          );
+          if (found) {
+            horizonEl = found;
+            break;
+          }
+        }
+
+        let slot = null;
+        let strategy = "";
+        for (const sel of vCfg.slotSelectors || []) {
+          const cand = Array.from(root.querySelectorAll(sel)).find(
+            (el) => isVisible(el) && !isInsideDialog(el) && !isRelated(el, horizonEl)
+          );
+          if (cand) {
+            slot = cand;
+            strategy = `selector:${sel}`;
+            break;
+          }
+        }
+        if (!slot) {
+          const cands = Array.from(
+            root.querySelectorAll('[class*="cover"], .cover-preview-wrap > *')
+          ).filter((el) => {
+            if (!isVisible(el) || isInsideDialog(el) || isRelated(el, horizonEl)) return false;
+            const t = slotOwnText(el);
+            if (!t || t.length > 50) return false;
+            if (/4[:：]3/.test(t) && !/3[:：]4/.test(t)) return false;
+            return (vCfg.slotTextKeywords || []).some((kw) => t.includes(norm(kw)));
+          });
+          if (cands.length > 0) {
+            cands.sort((a, b) => {
+              const aImg = readSlotSrc(a) ? 0 : 1;
+              const bImg = readSlotSrc(b) ? 0 : 1;
+              if (aImg !== bImg) return aImg - bImg;
+              return slotOwnText(a).length - slotOwnText(b).length;
+            });
+            slot = cands[0];
+            strategy = "keyword";
+          }
+        }
+        if (!slot && horizonEl) {
+          for (const preview of root.querySelectorAll(".cover-preview-wrap")) {
+            for (const kid of preview.children) {
+              if (!isVisible(kid) || isInsideDialog(kid) || isRelated(kid, horizonEl)) continue;
+              if (readSlotSrc(kid) || /编辑|封面|主页|3[:：]4/.test(slotOwnText(kid))) {
+                slot = kid;
+                strategy = "sibling-of-horizon";
+                break;
+              }
+            }
+            if (slot) break;
+          }
+        }
+        if (!slot && !horizonEl) {
+          const singlePreview = Array.from(root.querySelectorAll(".cover-preview-wrap")).find(
+            (el) => isVisible(el) && !isInsideDialog(el)
+          );
+          if (singlePreview) {
+            slot = singlePreview;
+            strategy = "cover-preview-wrap";
+          }
+        }
+        if (!slot) return { ok: false, reason: "slot-not-found" };
+
+        slot.setAttribute(attr, token);
+        let srcBefore = readSlotSrc(slot);
+        if (!srcBefore) {
+          for (const sel of vCfg.slotImgSelectors || []) {
+            const img = root.querySelector(sel);
+            if (img && !isInsideDialog(img) && !isRelated(img, horizonEl) && (img.currentSrc || img.src)) {
+              srcBefore = String(img.currentSrc || img.src || "").trim();
+              break;
+            }
+          }
+        }
+        slot.click();
+        return { ok: true, strategy, srcBefore };
+      },
+      SPH_VERTICAL_COVER_SELECTORS,
+      slotAttr,
+      slotToken
     );
-    if (!dlg) return false;
-    for (const el of dlg.querySelectorAll("*")) {
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || el.children.length > 2) continue;
-      if (norm(el.textContent) === "上传封面") {
-        el.click();
-        return true;
-      }
+
+    if (!locateRes || !locateRes.ok) {
+      throw new Error(
+        `未找到视频号封面编辑入口（.vertical-cover-wrap，reason=${
+          (locateRes && locateRes.reason) || "unknown"
+        }）`
+      );
     }
-    return false;
-  });
-  if (!tabbed) throw new Error("视频号封面弹窗内未找到「上传封面」入口");
-  await page.waitForTimeout(1200);
-
-  // 注入图片文件（探针实证：input 挂 .single-cover-uploader-wrap，隐藏可注入）
-  const inputHandle = await page.evaluateHandle(() => {
-    const app = document.querySelector("wujie-app.wujie_iframe");
-    const root = app && app.shadowRoot;
-    if (!root) return null;
-    return (
-      root.querySelector('.single-cover-uploader-wrap input[type="file"]') ||
-      [...root.querySelectorAll('input[type="file"]')].find((i) =>
-        /image/.test(i.accept || "")
-      ) ||
-      null
+    console.log(
+      `[sph] 已点击竖封面(3:4)入口（策略=${locateRes.strategy}，原src=${String(
+        locateRes.srcBefore || ""
+      ).slice(0, 80)}）`
     );
-  });
-  const inputEl = inputHandle.asElement();
-  if (!inputEl) throw new Error("未找到视频号封面上传 file input");
-  await inputEl.uploadFile(path.resolve(coverPath));
-  console.log("[sph] 封面文件已注入上传区:", coverPath);
 
-  // 等上传+裁剪视图落定（1080x1440 与 3:4 槽位同比，通常无强制裁剪步骤）
-  await page.waitForTimeout(5000);
-
-  // 点「确定」（兜底再试「确认」）
-  const confirmed = await page.evaluate(() => {
-    const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
-    const app = document.querySelector("wujie-app.wujie_iframe");
-    const root = app && app.shadowRoot;
-    if (!root) return { ok: false, reason: "no-shadow" };
-    const dlg = [...root.querySelectorAll(".weui-desktop-dialog")].find(
-      (d) =>
-        /编辑封面|个人主页卡片|更换封面/.test(d.textContent || "") &&
-        d.getBoundingClientRect().width > 0
+    // 等「编辑封面 / 编辑个人主页卡片」弹窗可见
+    stage = "等待竖封面弹窗";
+    await page.waitForFunction(
+      (cfg) => {
+        const app = document.querySelector(cfg.wujieHost);
+        const root = app && app.shadowRoot;
+        if (!root) return false;
+        for (const d of root.querySelectorAll(cfg.dialogSelector)) {
+          const t = (d.textContent || "").replace(/\s+/g, "");
+          const r = d.getBoundingClientRect();
+          if (r.width > 0 && cfg.dialogKeywords.some((kw) => t.includes(kw))) {
+            return true;
+          }
+        }
+        return false;
+      },
+      { timeout: 15000 },
+      SPH_VERTICAL_COVER_SELECTORS
     );
-    if (!dlg) return { ok: false, reason: "no-dialog" };
-    for (const label of ["确定", "确认"]) {
-      for (const b of dlg.querySelectorAll(
-        "button,.weui-desktop-btn,[role='button']"
-      )) {
-        const r = b.getBoundingClientRect();
-        if (r.width > 0 && !b.disabled && norm(b.textContent) === label) {
-          b.click();
-          return { ok: true, label };
+    await page.waitForTimeout(1200);
+
+    // 切到「上传封面」
+    stage = "点击上传封面入口";
+    const tabRes = await page.evaluate((cfg) => {
+      const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+      const app = document.querySelector(cfg.wujieHost);
+      const root = app && app.shadowRoot;
+      if (!root) return { ok: false, reason: "no-shadow" };
+      const dlg = Array.from(root.querySelectorAll(cfg.dialogSelector)).find((d) => {
+        const t = norm(d.textContent);
+        return (
+          d.getBoundingClientRect().width > 0 &&
+          cfg.dialogKeywords.some((kw) => t.includes(kw))
+        );
+      });
+      if (!dlg) return { ok: false, reason: "no-dialog" };
+      for (const el of dlg.querySelectorAll("*")) {
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || el.children.length > 2) continue;
+        if (cfg.uploadTabTexts.includes(norm(el.textContent))) {
+          el.click();
+          return { ok: true, clickedTab: true };
         }
       }
+      if (dlg.querySelector('input[type="file"]')) {
+        return { ok: true, clickedTab: false };
+      }
+      return { ok: false, reason: "no-upload-tab" };
+    }, SPH_VERTICAL_COVER_SELECTORS);
+    if (!tabRes || !tabRes.ok) {
+      throw new Error(
+        `视频号封面弹窗内未找到「上传封面」入口（${(tabRes && tabRes.reason) || "unknown"}）`
+      );
     }
-    return { ok: false, reason: "no-确定/确认" };
-  });
-  if (!confirmed.ok) {
-    throw new Error(`视频号封面弹窗确认失败: ${confirmed.reason}`);
-  }
-  console.log("[sph] 封面弹窗已点「" + confirmed.label + "」");
-  await page.waitForTimeout(3500);
+    if (tabRes.clickedTab) {
+      await page.waitForTimeout(1200);
+    }
 
-  // 校验：弹窗已关 + 槽位 img src 相对设置前变化；微信 CDN 域名为强信号
-  const after = await page.evaluate(() => {
-    const app = document.querySelector("wujie-app.wujie_iframe");
-    const root = app && app.shadowRoot;
-    if (!root) return { src: "", dialogOpen: false };
-    const img = root.querySelector(".cover-img-vertical");
-    const dlg = [...root.querySelectorAll(".weui-desktop-dialog")].find(
-      (d) =>
-        /编辑封面|个人主页卡片|更换封面/.test(d.textContent || "") &&
-        d.getBoundingClientRect().width > 0
+    // 优先在当前可见封面弹窗内定位 file input，避免双封面槽位下误拿隐藏弹窗的 input
+    stage = "注入竖封面文件";
+    const inputHandle = await page.evaluateHandle((cfg) => {
+      const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+      const app = document.querySelector(cfg.wujieHost);
+      const root = app && app.shadowRoot;
+      if (!root) return null;
+      const dlg = Array.from(root.querySelectorAll(cfg.dialogSelector)).find((d) => {
+        const t = norm(d.textContent);
+        return (
+          d.getBoundingClientRect().width > 0 &&
+          cfg.dialogKeywords.some((kw) => t.includes(kw))
+        );
+      });
+      const scopes = dlg ? [dlg, root] : [root];
+      for (const scope of scopes) {
+        for (const sel of cfg.fileInputSelectors) {
+          const found = scope.querySelector(sel);
+          if (found) return found;
+        }
+        const byAccept = Array.from(scope.querySelectorAll('input[type="file"]')).find(
+          (i) => /image/i.test(i.accept || "")
+        );
+        if (byAccept) return byAccept;
+      }
+      return null;
+    }, SPH_VERTICAL_COVER_SELECTORS);
+    const inputEl = inputHandle && inputHandle.asElement ? inputHandle.asElement() : null;
+    if (!inputEl) throw new Error("未找到视频号封面上传 file input");
+    await inputEl.uploadFile(path.resolve(effectivePath));
+    console.log("[sph] 封面文件已注入上传区:", effectivePath);
+
+    // 等上传+裁剪视图落定（1080x1440 与 3:4 槽位同比，通常无强制裁剪步骤）
+    if (waitAfterUploadMs > 0) {
+      await page.waitForTimeout(waitAfterUploadMs);
+    }
+
+    // 点「确定」（兜底再试「确认」）
+    stage = "确认竖封面弹窗";
+    const confirmed = await page.evaluate((cfg) => {
+      const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+      const app = document.querySelector(cfg.wujieHost);
+      const root = app && app.shadowRoot;
+      if (!root) return { ok: false, reason: "no-shadow" };
+      const dlg = Array.from(root.querySelectorAll(cfg.dialogSelector)).find((d) => {
+        const t = norm(d.textContent);
+        return (
+          d.getBoundingClientRect().width > 0 &&
+          cfg.dialogKeywords.some((kw) => t.includes(kw))
+        );
+      });
+      if (!dlg) return { ok: false, reason: "no-dialog" };
+      for (const label of cfg.confirmButtonTexts) {
+        for (const b of dlg.querySelectorAll(
+          "button,.weui-desktop-btn,[role='button']"
+        )) {
+          const r = b.getBoundingClientRect();
+          if (r.width > 0 && !b.disabled && norm(b.textContent) === label) {
+            b.click();
+            return { ok: true, label };
+          }
+        }
+      }
+      return { ok: false, reason: "no-确定/确认" };
+    }, SPH_VERTICAL_COVER_SELECTORS);
+    if (!confirmed || !confirmed.ok) {
+      throw new Error(
+        `视频号封面弹窗确认失败: ${(confirmed && confirmed.reason) || "unknown"}`
+      );
+    }
+    console.log("[sph] 封面弹窗已点「" + confirmed.label + "」");
+
+    // 轮询校验：弹窗已关 + 标记的 3:4 槽位图片 src 相对设置前变化
+    stage = "校验竖封面生效";
+    const deadline = Date.now() + Math.max(0, pollTimeoutMs);
+    let after = { src: "", dialogOpen: true };
+    do {
+      after = await page.evaluate(
+        (cfg, attr, token) => {
+          const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+          const app = document.querySelector(cfg.wujieHost);
+          const root = app && app.shadowRoot;
+          if (!root) return { src: "", dialogOpen: false };
+          const isInsideDialog = (el) => {
+            let cur = el;
+            while (cur && cur !== root) {
+              if (String(cur.className || "").includes("weui-desktop-dialog")) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          };
+          const readBgUrl = (el) => {
+            if (!el) return "";
+            let bg = "";
+            try {
+              bg = String(getComputedStyle(el).backgroundImage || "");
+            } catch (_) {}
+            if (!bg && el.style && el.style.backgroundImage) {
+              bg = String(el.style.backgroundImage || "");
+            }
+            const m = bg.match(/url\((["']?)(.*?)\1\)/i);
+            const url = m && m[2] ? m[2].trim() : "";
+            return url && !/^data:image\/svg/i.test(url) ? url : "";
+          };
+          const readSlotSrc = (slot) => {
+            if (!slot) return "";
+            const imgs = Array.from(slot.querySelectorAll("img")).filter((img) => {
+              if (isInsideDialog(img)) return false;
+              const s = String(img.currentSrc || img.src || img.getAttribute("src") || "").trim();
+              if (!s || /^data:image\/svg/i.test(s)) return false;
+              const r = img.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && r.width < 24 && r.height < 24) return false;
+              return true;
+            });
+            if (imgs.length > 0) {
+              imgs.sort((a, b) => {
+                const aCover = /cover-img|vertical-img|horizon-img|img-size/i.test(a.className || "") ? 0 : 1;
+                const bCover = /cover-img|vertical-img|horizon-img|img-size/i.test(b.className || "") ? 0 : 1;
+                if (aCover !== bCover) return aCover - bCover;
+                const aNet = /^(https?:|blob:)/i.test(a.currentSrc || a.src || "") ? 0 : 1;
+                const bNet = /^(https?:|blob:)/i.test(b.currentSrc || b.src || "") ? 0 : 1;
+                if (aNet !== bNet) return aNet - bNet;
+                const ra = a.getBoundingClientRect();
+                const rb = b.getBoundingClientRect();
+                return rb.width * rb.height - ra.width * ra.height;
+              });
+              return String(imgs[0].currentSrc || imgs[0].src || imgs[0].getAttribute("src") || "").trim();
+            }
+            const selfBg = readBgUrl(slot);
+            if (selfBg) return selfBg;
+            for (const node of slot.querySelectorAll("*")) {
+              if (isInsideDialog(node)) continue;
+              const u = readBgUrl(node);
+              if (u) return u;
+            }
+            return "";
+          };
+          const marked = root.querySelector(`[${attr}="${token}"]`);
+          let src = readSlotSrc(marked);
+          if (!src) {
+            for (const sel of cfg.slotImgSelectors || []) {
+              const cand = root.querySelector(sel);
+              if (cand && !isInsideDialog(cand) && (cand.currentSrc || cand.src)) {
+                src = String(cand.currentSrc || cand.src || "").trim();
+                break;
+              }
+            }
+          }
+          const dlg = Array.from(root.querySelectorAll(cfg.dialogSelector)).find((d) => {
+            const t = norm(d.textContent);
+            return (
+              d.getBoundingClientRect().width > 0 &&
+              cfg.dialogKeywords.some((kw) => t.includes(kw))
+            );
+          });
+          return { src, dialogOpen: !!dlg };
+        },
+        SPH_VERTICAL_COVER_SELECTORS,
+        slotAttr,
+        slotToken
+      );
+      const changed = Boolean(after.src && after.src !== locateRes.srcBefore);
+      if (!after.dialogOpen && changed) {
+        break;
+      }
+      if (Date.now() < deadline) {
+        await page.waitForTimeout(500);
+      }
+    } while (Date.now() < deadline);
+
+    const changed = Boolean(after.src && after.src !== locateRes.srcBefore);
+    if (!changed) {
+      throw new Error(
+        `视频号封面设置后槽位图片未变化（src=${(after.src || "").slice(0, 120)}, 弹窗仍开=${after.dialogOpen}）`
+      );
+    }
+    const cdn = /qpic|weixin|wechat|wx\.qq|qq\.com/.test(after.src);
+    console.log(
+      `[sph] 自定义封面(3:4)已设置并校验通过（src变化=true, CDN=${cdn}, 弹窗已关=${!after.dialogOpen}）: ${after.src.slice(0, 120)}`
     );
-    return { src: img ? img.src : "", dialogOpen: !!dlg };
-  });
-  const changed = !!after.src && after.src !== srcBefore;
-  if (!changed) {
-    throw new Error(
-      `视频号封面设置后槽位图片未变化（src=${(after.src || "").slice(0, 120)}, 弹窗仍开=${after.dialogOpen}）`
-    );
-  }
-  const cdn = /qpic|weixin|wechat|wx\.qq|qq\.com/.test(after.src);
-  console.log(
-    `[sph] 自定义封面已设置并校验通过（src变化=true, CDN=${cdn}, 弹窗已关=${!after.dialogOpen}）: ${after.src.slice(0, 120)}`
-  );
-  if (after.dialogOpen) {
-    console.warn("[sph] ⚠️ 封面弹窗未关闭，尝试 Esc 收敛");
-    await page.keyboard.press("Escape").catch(() => {});
-    await page.waitForTimeout(1000);
+    if (after.dialogOpen) {
+      console.warn("[sph] ⚠️ 封面弹窗未关闭，尝试 Esc 收敛");
+      await page.keyboard.press("Escape").catch(() => {});
+      await page.waitForTimeout(1000);
+    }
+  } catch (err) {
+    await dumpSphHorizontalCoverDiagnostics(page, `vertical-${stage}`, { data, window });
+    throw err;
+  } finally {
+    await page
+      .evaluate((cfg, attr, token) => {
+        const app = document.querySelector(cfg.wujieHost);
+        const root = app && app.shadowRoot;
+        const el = root && root.querySelector(`[${attr}="${token}"]`);
+        if (el) el.removeAttribute(attr);
+      }, SPH_VERTICAL_COVER_SELECTORS, slotAttr, slotToken)
+      .catch(() => {});
   }
 }
 
 /**
- * 视频号横版封面（4:3）DOM 选择器集中配置【未经真机校准，待真机存草稿核对】。
+ * 视频号横版封面（4:3 分享卡片）DOM 选择器集中配置（2026-12-08 真机核实：横屏视频命中 .horizon-cover-wrap）。
  * 所有查询均在 wujie-app.wujie_iframe 的 shadowRoot 内执行；
  * 修改选择器只需改本对象，任何一步失败都会采集封面区 outerHTML 片段与诊断截图。
  */
@@ -571,11 +1256,11 @@ export const SPH_HORIZONTAL_COVER_SELECTORS = Object.freeze({
     '[class*="horizon" i][class*="cover" i] img',
     '[class*="horizontal" i][class*="cover" i] img',
   ],
-  // 文案兜底关键字（在非竖封面的 cover 容器里匹配）
-  slotTextKeywords: ["4:3", "4：3", "横封面", "横版封面", "横屏封面", "朋友圈"],
+  // 文案兜底关键字（在非竖封面的 cover 容器里匹配；已排除「个人主页和分享卡片(3:4)」）
+  slotTextKeywords: ["4:3", "4：3", "横封面", "横版封面", "横屏封面", "朋友圈", "分享卡片"],
   // 封面编辑弹窗
   dialogSelector: ".weui-desktop-dialog",
-  dialogKeywords: ["编辑封面", "更换封面", "上传封面", "个人主页卡片"],
+  dialogKeywords: ["编辑封面", "更换封面", "上传封面", "个人主页卡片", "分享卡片"],
   // 弹窗内上传封面入口文案
   uploadTabTexts: ["上传封面", "本地上传"],
   // 文件输入框
@@ -586,7 +1271,7 @@ export const SPH_HORIZONTAL_COVER_SELECTORS = Object.freeze({
   // 确认按钮文案
   confirmButtonTexts: ["确定", "确认"],
   // 诊断采集容器选择器
-  diagContainerSelector: '.cover-preview-wrap, .vertical-cover-wrap, [class*="cover"]',
+  diagContainerSelector: '.cover-preview-wrap, .vertical-cover-wrap, .horizon-cover-wrap, [class*="cover"]',
 });
 
 async function dumpSphHorizontalCoverDiagnostics(page, stage, { data, window } = {}) {
@@ -730,13 +1415,14 @@ export async function uploadSphHorizontalCover(
           }
         }
 
-        // 策略 2：按文案关键字（4:3 / 横封面 等）定位非竖封面槽位
+        // 策略 2：按文案关键字（4:3 / 横封面 / 分享卡片 等）定位非竖封面槽位
         if (!slot) {
           const cands = Array.from(
             root.querySelectorAll('[class*="cover"], .cover-preview-wrap')
           ).filter((el) => {
             if (!isVisible(el) || isVerticalRelated(el)) return false;
             const t = norm(el.textContent);
+            if (/个人主页.*分享卡片|3[:：]4/.test(t)) return false;
             return (
               t.length <= 40 &&
               cfg.slotTextKeywords.some((kw) => t.includes(norm(kw)))
@@ -767,18 +1453,41 @@ export async function uploadSphHorizontalCover(
 
         if (!slot) return { ok: false, reason: "slot-not-found" };
 
+        const isInsideDialog = (el) => {
+          let cur = el;
+          while (cur && cur !== root) {
+            if (String(cur.className || "").includes("weui-desktop-dialog")) return true;
+            cur = cur.parentElement;
+          }
+          return false;
+        };
+        const readSlotImgSrc = (container) => {
+          if (!container) return "";
+          const imgs = Array.from(container.querySelectorAll("img")).filter((im) => {
+            if (isInsideDialog(im)) return false;
+            const s = String(im.currentSrc || im.src || im.getAttribute("src") || "").trim();
+            if (!s || /^data:image\/svg/i.test(s)) return false;
+            const r = im.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.width < 24 && r.height < 24) return false;
+            return true;
+          });
+          if (imgs.length > 0) {
+            return String(imgs[0].currentSrc || imgs[0].src || imgs[0].getAttribute("src") || "").trim();
+          }
+          return "";
+        };
+
         slot.setAttribute(attr, token);
-        let img = slot.querySelector("img");
-        if (!img) {
+        let srcBefore = readSlotImgSrc(slot);
+        if (!srcBefore) {
           for (const sel of cfg.slotImgSelectors) {
             const candidateImg = root.querySelector(sel);
-            if (candidateImg) {
-              img = candidateImg;
+            if (candidateImg && !isInsideDialog(candidateImg) && (candidateImg.currentSrc || candidateImg.src)) {
+              srcBefore = String(candidateImg.currentSrc || candidateImg.src || "").trim();
               break;
             }
           }
         }
-        const srcBefore = img && img.src ? img.src : "";
         slot.click();
         return { ok: true, strategy, srcBefore };
       },
@@ -862,21 +1571,32 @@ export async function uploadSphHorizontalCover(
       await page.waitForTimeout(1000);
     }
 
-    // 4. 注入 1440×1080 横版封面文件
+    // 4. 注入 1440×1080 横版封面文件（优先在当前可见弹窗内定位 file input）
     stage = "注入横封面文件";
     const inputHandle = await page.evaluateHandle((cfg) => {
+      const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
       const app = document.querySelector(cfg.wujieHost);
       const root = app && app.shadowRoot;
       if (!root) return null;
-      for (const sel of cfg.fileInputSelectors) {
-        const found = root.querySelector(sel);
-        if (found) return found;
+      const dlg = Array.from(root.querySelectorAll(cfg.dialogSelector)).find((d) => {
+        const t = norm(d.textContent);
+        return (
+          d.getBoundingClientRect().width > 0 &&
+          cfg.dialogKeywords.some((kw) => t.includes(kw))
+        );
+      });
+      const scopes = dlg ? [dlg, root] : [root];
+      for (const scope of scopes) {
+        for (const sel of cfg.fileInputSelectors) {
+          const found = scope.querySelector(sel);
+          if (found) return found;
+        }
+        const byAccept = Array.from(scope.querySelectorAll('input[type="file"]')).find(
+          (i) => /image/i.test(i.accept || "")
+        );
+        if (byAccept) return byAccept;
       }
-      return (
-        Array.from(root.querySelectorAll('input[type="file"]')).find((i) =>
-          /image/i.test(i.accept || "")
-        ) || null
-      );
+      return null;
     }, SPH_HORIZONTAL_COVER_SELECTORS);
     const inputEl = inputHandle && inputHandle.asElement ? inputHandle.asElement() : null;
     if (!inputEl) {
@@ -940,12 +1660,33 @@ export async function uploadSphHorizontalCover(
           const root = app && app.shadowRoot;
           if (!root) return { src: "", dialogOpen: false };
           const marked = root.querySelector(`[${attr}="${token}"]`);
-          let img = marked ? marked.querySelector("img") : null;
-          if (!img) {
+          const isInsideDialog = (el) => {
+            let cur = el;
+            while (cur && cur !== root) {
+              if (String(cur.className || "").includes("weui-desktop-dialog")) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          };
+          let src = "";
+          if (marked) {
+            const imgs = Array.from(marked.querySelectorAll("img")).filter((im) => {
+              if (isInsideDialog(im)) return false;
+              const s = String(im.currentSrc || im.src || im.getAttribute("src") || "").trim();
+              if (!s || /^data:image\/svg/i.test(s)) return false;
+              const r = im.getBoundingClientRect();
+              if (r.width > 0 && r.height > 0 && r.width < 24 && r.height < 24) return false;
+              return true;
+            });
+            if (imgs.length > 0) {
+              src = String(imgs[0].currentSrc || imgs[0].src || imgs[0].getAttribute("src") || "").trim();
+            }
+          }
+          if (!src) {
             for (const sel of cfg.slotImgSelectors) {
               const cand = root.querySelector(sel);
-              if (cand && cand.src) {
-                img = cand;
+              if (cand && !isInsideDialog(cand) && (cand.currentSrc || cand.src)) {
+                src = String(cand.currentSrc || cand.src || "").trim();
                 break;
               }
             }
@@ -959,7 +1700,7 @@ export async function uploadSphHorizontalCover(
               );
             }
           );
-          return { src: img && img.src ? img.src : "", dialogOpen: !!dlg };
+          return { src, dialogOpen: !!dlg };
         },
         SPH_HORIZONTAL_COVER_SELECTORS,
         slotAttr,
@@ -1005,6 +1746,132 @@ export async function uploadSphHorizontalCover(
       }, SPH_HORIZONTAL_COVER_SELECTORS, slotAttr, slotToken)
       .catch(() => {});
   }
+}
+
+/**
+ * 视频号封面编排（单槽位竖屏 vs 双槽位横屏）：
+ * - 竖屏单槽位（「个人主页和分享卡片(3:4)」）：只上传 3:4 封面，干净跳过 4:3（不产生伪报错和失败截图）
+ * - 横屏双槽位（左 3:4「个人主页卡片」+ 右 4:3「分享卡片」）：先设 3:4，再设 4:3
+ */
+export async function applySphDualCovers(
+  page,
+  {
+    coverPath = "",
+    coverPathH = "",
+    data,
+    window,
+    detectTimeoutMs = 5000,
+    detectIntervalMs = 500,
+    waitAfterUploadMs = 5000,
+    pollTimeoutMs = 20000,
+    coverCompatImpl = coverCompat,
+  } = {}
+) {
+  const rawCoverPath = String(coverPath || "").trim();
+  const rawCoverPathH = String(coverPathH || "").trim();
+  if (!rawCoverPath && !rawCoverPathH) {
+    return { mode: "none", verticalApplied: false, horizontalApplied: false, skippedHorizontal: false };
+  }
+
+  const slots = await detectSphCoverSlots(page, {
+    timeoutMs: detectTimeoutMs,
+    intervalMs: detectIntervalMs,
+  });
+  console.log(
+    `[sph][cover] 槽位探测 mode=${slots.mode} vertical=${slots.hasVerticalSlot}(${
+      slots.verticalStrategy || "-"
+    }) horizontal=${slots.hasHorizontalSlot}(${slots.horizontalStrategy || "-"})`
+  );
+
+  // 竖屏视频：视频号只有单个「个人主页和分享卡片(3:4)」槽位，不生成也不上传 4:3 横版封面
+  if (slots.mode === "single" || (!slots.hasHorizontalSlot && slots.hasVerticalSlot)) {
+    const singleSource = rawCoverPath || rawCoverPathH;
+    const normalizedSingle =
+      typeof coverCompatImpl.normalizeCoverForUpload === "function"
+        ? await coverCompatImpl.normalizeCoverForUpload(singleSource)
+        : singleSource;
+    await uploadSphCustomCover(page, normalizedSingle, {
+      data,
+      window,
+      alreadyNormalized: true,
+      waitAfterUploadMs,
+      pollTimeoutMs,
+    });
+    console.log(
+      "[sph][cover] 竖版单封面模式（个人主页和分享卡片(3:4)），已设置 3:4 封面，跳过 4:3 分享卡片"
+    );
+    return {
+      mode: "single",
+      verticalApplied: true,
+      horizontalApplied: false,
+      skippedHorizontal: true,
+    };
+  }
+
+  // 横屏视频（双槽位）或未检出槽位（走完整流程保留诊断）：3:4 个人主页卡片 + 4:3 分享卡片
+  const dualCovers =
+    typeof coverCompatImpl.resolveDualCoversForUpload === "function"
+      ? await coverCompatImpl.resolveDualCoversForUpload({
+          coverPath: rawCoverPath,
+          coverPathH: rawCoverPathH,
+        })
+      : {
+          verticalPath: rawCoverPath
+            ? typeof coverCompatImpl.normalizeCoverForUpload === "function"
+              ? await coverCompatImpl.normalizeCoverForUpload(rawCoverPath)
+              : rawCoverPath
+            : "",
+          horizontalPath: rawCoverPathH || "",
+          horizontalAutoGenerated: false,
+          horizontalGenWarning: "",
+        };
+
+  let verticalApplied = false;
+  let horizontalApplied = false;
+  let verticalErr = null;
+  if (rawCoverPath) {
+    try {
+      await uploadSphCustomCover(page, dualCovers.verticalPath || rawCoverPath, {
+        data,
+        window,
+        alreadyNormalized: true,
+        waitAfterUploadMs,
+        pollTimeoutMs,
+      });
+      verticalApplied = true;
+    } catch (err) {
+      verticalErr = err;
+      console.warn(
+        "[sph] ⚠️ 竖版封面(3:4)设置失败，尝试关闭弹窗后继续设置横版封面(4:3)：",
+        (err && err.message) || err
+      );
+      const closed = await closeSphCoverDialogs(page);
+      if (!closed) throw err;
+    }
+  }
+  if (dualCovers.horizontalPath) {
+    await uploadSphHorizontalCover(page, dualCovers.horizontalPath, {
+      data,
+      window,
+      alreadyNormalized: true,
+      waitAfterUploadMs,
+      pollTimeoutMs,
+    });
+    horizontalApplied = true;
+  } else if (dualCovers.horizontalGenWarning) {
+    console.warn(
+      `[sph] 横版封面自动生成失败（仅保留竖封面，不中止发布）：${dualCovers.horizontalGenWarning}`
+    );
+  }
+  if (verticalErr && !horizontalApplied) {
+    throw verticalErr;
+  }
+  return {
+    mode: slots.mode,
+    verticalApplied,
+    horizontalApplied,
+    skippedHorizontal: false,
+  };
 }
 
 /**
@@ -1076,10 +1943,23 @@ const SPH_PUBLISH_VERIFY_SINCE_MARGIN_MS = 5 * 60 * 1000;
 export async function verifySphPublishLanded(
   page,
   expectedTitle,
-  { sinceMs = Date.now(), timeoutMs = SPH_PUBLISH_VERIFY_TIMEOUT_MS, intervalMs = SPH_PUBLISH_VERIFY_INTERVAL_MS } = {}
+  {
+    sinceMs = Date.now(),
+    timeoutMs = SPH_PUBLISH_VERIFY_TIMEOUT_MS,
+    intervalMs = SPH_PUBLISH_VERIFY_INTERVAL_MS,
+    fallbackTitles = [],
+  } = {}
 ) {
-  const expected = normalizeForCompare(expectedTitle || "").replace(/#/g, "");
-  if (!expected) return { verified: false, evidence: "标题为空，无法核验" };
+  const rawCandidates = [
+    ...(Array.isArray(expectedTitle) ? expectedTitle : [expectedTitle]),
+    ...(Array.isArray(fallbackTitles) ? fallbackTitles : []),
+  ];
+  const expectedList = [];
+  for (const cand of rawCandidates) {
+    const norm = normalizeForCompare(cand || "").replace(/#/g, "");
+    if (norm && !expectedList.includes(norm)) expectedList.push(norm);
+  }
+  if (expectedList.length === 0) return { verified: false, evidence: "标题为空，无法核验" };
   const sinceFloor = sinceMs - SPH_PUBLISH_VERIFY_SINCE_MARGIN_MS;
   const deadline = Date.now() + Math.max(timeoutMs, 0);
   let lastNote = "作品列表查询未返回";
@@ -1108,9 +1988,13 @@ export async function verifySphPublishLanded(
             ok: true,
             items: list.map((v) => {
               const d = v.desc || {};
+              const st = String((d.shortTitle && d.shortTitle[0] && d.shortTitle[0].shortTitle) || "");
+              const desc = String(d.description || "");
               return {
                 id: String(v.objectId || v.exportId || ""),
-                title: String((d.shortTitle && d.shortTitle[0] && d.shortTitle[0].shortTitle) || d.description || ""),
+                title: st || desc,
+                shortTitle: st,
+                description: desc,
                 createTime: Number(v.createTime) * 1000,
               };
             }),
@@ -1121,11 +2005,14 @@ export async function verifySphPublishLanded(
       })()`)
       .catch((e) => ({ ok: false, error: String((e && e.message) || e) }));
     if (r.ok) {
-      const hit = (r.items || []).find(
-        (w) =>
-          w.createTime >= sinceFloor &&
-          normalizeForCompare(w.title).replace(/#/g, "").includes(expected)
-      );
+      const hit = (r.items || []).find((w) => {
+        if (w.createTime < sinceFloor) return false;
+        const hayTitle = normalizeForCompare(w.title || "").replace(/#/g, "");
+        const hayDesc = normalizeForCompare(w.description || "").replace(/#/g, "");
+        return expectedList.some(
+          (exp) => hayTitle.includes(exp) || (hayDesc && hayDesc.includes(exp))
+        );
+      });
       if (hit) {
         return {
           verified: true,
@@ -1291,8 +2178,13 @@ export default async function (page, data, window, event, onFinish) {
 
   let sphRuleAdjustments = [];
   let sphAdjSummary = "";
+  let sphVerifyTitle = "";
+  let sphVerifyShortTitle = "";
+  let sphVerifyDesc = "";
   try {
     const text = buildPlatformVideoTextDetailed("视频号", data.data);
+    sphVerifyTitle = text.title || "";
+    sphVerifyDesc = text.description || "";
     sphRuleAdjustments = mergeRuleAdjustments(
       data.ruleAdjustments || (data.data && data.data.ruleAdjustments),
       text.adjustments
@@ -1366,6 +2258,7 @@ export default async function (page, data, window, event, onFinish) {
           `短标题未写入（期望含「${head(newBt)}」，回读校验失败）`
         );
       }
+      sphVerifyShortTitle = newBt;
     } else {
       console.log("视频号短标题未填写，跳过");
     }
@@ -1467,7 +2360,12 @@ export default async function (page, data, window, event, onFinish) {
     // 封面改为尽力而为：失败则关掉封面弹窗、用平台默认封面继续发布；弹窗关不掉才中止。
     if (rawCoverPath || rawCoverPathH) {
       try {
-        await applySphCovers();
+        await applySphDualCovers(page, {
+          coverPath: rawCoverPath,
+          coverPathH: rawCoverPathH,
+          data,
+          window,
+        });
       } catch (coverErr) {
         console.warn(
           "[sph] ⚠️ 封面设置失败，改用平台默认封面继续发布：",
@@ -1475,38 +2373,6 @@ export default async function (page, data, window, event, onFinish) {
         );
         const closed = await closeSphCoverDialogs(page);
         if (!closed) throw coverErr;
-      }
-    }
-    async function applySphCovers() {
-      const dualCovers =
-        typeof coverCompat.resolveDualCoversForUpload === "function"
-          ? await coverCompat.resolveDualCoversForUpload({
-              coverPath: rawCoverPath,
-              coverPathH: rawCoverPathH,
-            })
-          : {
-              verticalPath: rawCoverPath
-                ? typeof coverCompat.normalizeCoverForUpload === "function"
-                  ? await coverCompat.normalizeCoverForUpload(rawCoverPath)
-                  : rawCoverPath
-                : "",
-              horizontalPath: rawCoverPathH || "",
-              horizontalAutoGenerated: false,
-              horizontalGenWarning: "",
-            };
-      if (rawCoverPath) {
-        await uploadSphCustomCover(page, dualCovers.verticalPath || rawCoverPath);
-      }
-      if (dualCovers.horizontalPath) {
-        await uploadSphHorizontalCover(page, dualCovers.horizontalPath, {
-          data,
-          window,
-          alreadyNormalized: true,
-        });
-      } else if (dualCovers.horizontalGenWarning) {
-        console.warn(
-          `[sph] 横版封面自动生成失败（仅保留竖封面，不中止发布）：${dualCovers.horizontalGenWarning}`
-        );
       }
     }
 
@@ -1601,7 +2467,22 @@ export default async function (page, data, window, event, onFinish) {
       // 直接发布：与抖音同策略，成功信号命中后必须经作品列表核验
       verifyPublishOutcome: isDraftMode
         ? undefined
-        : () => verifySphPublishLanded(page, text.title, { sinceMs: publishClickedAt }),
+        : () => {
+            const verifyPrimary =
+              sphVerifyShortTitle ||
+              sphVerifyTitle ||
+              (sphVerifyDesc ? head(sphVerifyDesc, 24) : "") ||
+              (data.data && (data.data.shortTitle || data.data.title)) ||
+              "";
+            const verifyFallbacks = [
+              sphVerifyTitle,
+              sphVerifyDesc ? head(sphVerifyDesc, 24) : "",
+            ].filter((s) => s && s.length >= 6);
+            return verifySphPublishLanded(page, verifyPrimary, {
+              sinceMs: publishClickedAt,
+              fallbackTitles: verifyFallbacks,
+            });
+          },
     });
   } catch (err) {
     const detail =

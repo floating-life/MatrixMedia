@@ -1131,6 +1131,145 @@ export function bjhCoverReadyState(doc, cfg) {
 }
 
 /**
+ * 判断 .form-cover 里第 2 个 cover-container（竖版 3:4）是否已有可用封面。
+ * 纯函数，不点击、不改 DOM。必须自包含（不引用模块内其他绑定），
+ * 上传流程会把它序列化进页面执行。
+ *
+ * @param {Document} doc
+ * @param {typeof BJH_COVER_SELECTORS} [cfg]
+ */
+export function bjhVerticalCoverReadyState(doc, cfg) {
+  cfg = cfg || {};
+  var formSelector = cfg.formCoverSelector || ".form-cover";
+  var boxSelector = cfg.coverContainerSelector || '[class*="cover-container"]';
+  var placeholderMark = String(cfg.placeholderClassFragment || "placeholder").toLowerCase();
+
+  function result(ready, reason, extra) {
+    extra = extra || {};
+    return {
+      ready: !!ready,
+      reason: reason,
+      formFound: !!extra.formFound,
+      containerFound: !!extra.containerFound,
+      boxCount: Number(extra.boxCount) || 0,
+      imgs: extra.imgs || [],
+      primarySrc: String(extra.primarySrc || ""),
+    };
+  }
+  function classNameOf(el) {
+    if (!el) return "";
+    if (typeof el.className === "string") return el.className;
+    if (el.className && typeof el.className.baseVal === "string") return el.className.baseVal;
+    if (el.getAttribute) return String(el.getAttribute("class") || "");
+    return "";
+  }
+  function isPlaceholder(el) {
+    if (!placeholderMark) return false;
+    return classNameOf(el).toLowerCase().indexOf(placeholderMark) !== -1;
+  }
+  function readSrc(img) {
+    if (!img) return "";
+    var attr = null;
+    if (img.getAttribute) attr = img.getAttribute("src");
+    if (attr != null && String(attr).trim() === "") return "";
+    if (attr != null && String(attr).trim()) {
+      var raw = String(attr).trim();
+      if (raw.toLowerCase().indexOf("data:") === 0) return raw;
+      if (typeof img.src === "string" && img.src.trim()) return img.src.trim();
+      return raw;
+    }
+    if (typeof img.src === "string") return img.src.trim();
+    return "";
+  }
+  function usable(img) {
+    if (!img || isPlaceholder(img)) return false;
+    var src = readSrc(img);
+    if (!src) return false;
+    if (src.toLowerCase().indexOf("data:") === 0) return false;
+    return true;
+  }
+  function listImgs(container) {
+    var imgs = [];
+    if (!container || typeof container.querySelectorAll !== "function") return imgs;
+    var nodes = [];
+    try {
+      nodes = container.querySelectorAll("img");
+    } catch (e) {
+      nodes = [];
+    }
+    var n = nodes && typeof nodes.length === "number" ? nodes.length : 0;
+    for (var i = 0; i < n && imgs.length < 20; i++) {
+      var src = readSrc(nodes[i]);
+      imgs.push({
+        src: String(src || "").slice(0, 180),
+        placeholder: isPlaceholder(nodes[i]),
+        usable: usable(nodes[i]),
+      });
+    }
+    return imgs;
+  }
+
+  if (!doc || typeof doc.querySelector !== "function") {
+    return result(false, "form-missing");
+  }
+  var form = null;
+  try {
+    form = doc.querySelector(formSelector);
+  } catch (e) {
+    form = null;
+  }
+  if (!form) return result(false, "form-missing");
+
+  var found = [];
+  try {
+    found = form.querySelectorAll(boxSelector);
+  } catch (e2) {
+    found = [];
+  }
+  var boxes = [];
+  var count = found && typeof found.length === "number" ? found.length : 0;
+  for (var bi = 0; bi < count; bi++) boxes.push(found[bi]);
+  if (boxes.length < 2) {
+    return result(false, "vertical-container-missing", {
+      formFound: true,
+      containerFound: false,
+      boxCount: boxes.length,
+    });
+  }
+
+  var secondImgs = listImgs(boxes[1]);
+  var firstUsable = null;
+  for (var i = 0; i < secondImgs.length; i++) {
+    if (secondImgs[i].usable) {
+      firstUsable = secondImgs[i];
+      break;
+    }
+  }
+  if (firstUsable) {
+    return result(true, "img", {
+      formFound: true,
+      containerFound: true,
+      boxCount: boxes.length,
+      imgs: secondImgs,
+      primarySrc: firstUsable.src,
+    });
+  }
+  var reason = "no-cover";
+  if (secondImgs.length) {
+    if (secondImgs[0].placeholder) reason = "placeholder";
+    else if (String(secondImgs[0].src || "").toLowerCase().indexOf("data:") === 0) reason = "data-uri";
+    else if (!secondImgs[0].src) reason = "empty-src";
+  }
+  return result(false, reason, {
+    formFound: true,
+    containerFound: true,
+    boxCount: boxes.length,
+    imgs: secondImgs,
+    primarySrc: "",
+  });
+}
+
+/**
  * 智能推荐封面里是否已有可点的非 placeholder 图。纯函数，自包含。
  * @param {Document} doc
  * @param {typeof BJH_COVER_SELECTORS} [cfg]
@@ -1482,6 +1621,69 @@ export async function waitForBjhHorizontalCover(page, options) {
 }
 
 /**
+ * 轮询 .form-cover 第 2 个 cover-container（竖版 3:4）是否已落成。
+ * 若传入 previousSrc（横版上传后被平台自动回填的旧竖版图），需等到 src 相对 previousSrc 发生变化。
+ */
+export async function waitForBjhVerticalCover(page, options) {
+  const timeoutMs =
+    options && options.timeoutMs != null
+      ? options.timeoutMs
+      : BJH_CUSTOM_COVER_READY_TIMEOUT_MS;
+  const intervalMs =
+    options && options.intervalMs != null ? options.intervalMs : 500;
+  const previousSrc = String((options && options.previousSrc) || "").trim();
+  const createError =
+    options && typeof options.createError === "function"
+      ? options.createError
+      : () => createBjhCustomCoverFailedError("竖版封面落成");
+  const selectors = BJH_COVER_SELECTORS;
+  const checkFn = buildBjhPageFn(
+    bjhVerticalCoverReadyState.toString(),
+    "return fn(document, cfg);"
+  );
+  const diagFn = buildBjhPageFn(
+    collectBjhCoverDiagnostics.toString(),
+    "return fn(document, cfg);"
+  );
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  console.log(
+    `[bjh][cover] 等待竖版封面(3:4)就绪（间隔 ${intervalMs}ms，最长 ${Math.round(
+      timeoutMs / 1000
+    )}s${previousSrc ? "，要求 src 相对旧图变化" : ""}）`
+  );
+  let last = null;
+  while (true) {
+    last = await page.evaluate(checkFn, selectors);
+    const changed = Boolean(
+      last && last.ready && (!previousSrc || (last.primarySrc && last.primarySrc !== previousSrc))
+    );
+    if (changed) {
+      console.log(
+        `[bjh][cover] 竖版封面(3:4)已就绪 reason=${last.reason} src=${String(
+          last.primarySrc || ""
+        ).slice(0, 120)}`
+      );
+      return last;
+    }
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(intervalMs);
+  }
+  let diag = null;
+  try {
+    diag = await page.evaluate(diagFn, selectors);
+  } catch (e) {
+    console.warn(
+      `[bjh][cover] 采集竖版封面区诊断失败: ${(e && e.message) || e}`
+    );
+  }
+  const html = diag && diag.outerHTML ? String(diag.outerHTML).slice(0, 1500) : "";
+  const imgs = diag && diag.imgs ? diag.imgs : (last && last.imgs) || [];
+  console.warn(`[bjh][cover] 竖版封面未就绪，封面区 outerHTML=${html}`);
+  console.warn(`[bjh][cover] 竖版封面未就绪，img 列表=${JSON.stringify(imgs)}`);
+  throw createError();
+}
+
+/**
  * 没给封面：等「智能推荐封面」出现非 placeholder 的图（≤90s），点第 1 张，
  * 再按横版 cover-container 判定。仍不就绪则抛可重试错误，不点发布。
  */
@@ -1586,7 +1788,7 @@ export async function resolveBjh16x9CoverFile({
     return {
       ok: true,
       coverPath: gen.coverPath,
-      generated: true,
+      generated: gen.generated !== false,
       sourceKind: gen.sourceKind || sourceKind,
     };
   }
@@ -1617,6 +1819,55 @@ export async function resolveBjh16x9CoverFile({
   };
 }
 
+/**
+ * 解析百家号竖版封面（3:4，1080×1440）：
+ * 复用 coverCompat.normalizeCoverForUpload（已是 1080×1440 jpg/png 免重编码透传）。
+ */
+export async function resolveBjh3x4CoverFile({ coverPath = "" } = {}) {
+  const rawV = String(coverPath || "").trim();
+  if (!rawV) {
+    return {
+      ok: false,
+      coverPath: "",
+      normalized: false,
+      reason: "未提供竖版封面",
+    };
+  }
+  try {
+    if (!fs.existsSync(rawV) || !fs.statSync(rawV).isFile()) {
+      return {
+        ok: false,
+        coverPath: "",
+        normalized: false,
+        reason: `竖版封面文件不存在: ${rawV}`,
+      };
+    }
+  } catch (e) {
+    return {
+      ok: false,
+      coverPath: "",
+      normalized: false,
+      reason: (e && e.message) || `竖版封面文件不可读: ${rawV}`,
+    };
+  }
+  let normalizedPath = rawV;
+  try {
+    if (typeof coverCompat.normalizeCoverForUpload === "function") {
+      normalizedPath = await coverCompat.normalizeCoverForUpload(rawV);
+    }
+  } catch (e) {
+    console.warn(
+      `[bjh][cover] 3:4 竖版封面归一失败，回退原图: ${(e && e.message) || e}`
+    );
+    normalizedPath = rawV;
+  }
+  return {
+    ok: true,
+    coverPath: normalizedPath || rawV,
+    normalized: normalizedPath !== rawV,
+  };
+}
+
 function readBjhProvidedCover(data) {
   const from = (obj, key) => String((obj && obj[key]) || "").trim();
   return {
@@ -1638,7 +1889,7 @@ function isBjhCoverModalOpen() {
     const r = w.getBoundingClientRect();
     const st = getComputedStyle(w);
     if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") return false;
-    return /封面截取/.test(w.innerText || w.textContent || "");
+    return /封面截取|竖版封面|横版封面|封面预览/.test(w.innerText || w.textContent || "");
   });
 }
 function isBjhCoverModalOpenNegated() {
@@ -1647,14 +1898,20 @@ function isBjhCoverModalOpenNegated() {
     const r = w.getBoundingClientRect();
     const st = getComputedStyle(w);
     if (r.width <= 0 || r.height <= 0 || st.display === "none" || st.visibility === "hidden") return false;
-    return /封面截取/.test(w.innerText || w.textContent || "");
+    return /封面截取|竖版封面|横版封面|封面预览/.test(w.innerText || w.textContent || "");
   });
 }
 function locateBjhCoverModalConfirm() {
   const wraps = [...document.querySelectorAll(".cheetah-modal-wrap")].filter((w) => {
     const r = w.getBoundingClientRect();
     const st = getComputedStyle(w);
-    return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || w.textContent || "");
+    return (
+      r.width > 0 &&
+      r.height > 0 &&
+      st.display !== "none" &&
+      st.visibility !== "hidden" &&
+      /封面截取|竖版封面|横版封面|封面预览/.test(w.innerText || w.textContent || "")
+    );
   });
   const wrap = wraps[wraps.length - 1];
   if (!wrap) return { ok: false, reason: "no-cover-modal" };
@@ -1688,9 +1945,21 @@ async function dismissBjhSuggestionInModal(page) {
       const wrap = [...document.querySelectorAll(".cheetah-modal-wrap")].filter((w) => {
         const r = w.getBoundingClientRect();
         const st = getComputedStyle(w);
-        return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" && /封面截取/.test(w.innerText || w.textContent || "");
+        return (
+          r.width > 0 &&
+          r.height > 0 &&
+          st.display !== "none" &&
+          st.visibility !== "hidden" &&
+          /封面截取|竖版封面|横版封面|封面预览/.test(w.innerText || w.textContent || "")
+        );
       }).pop();
-      const title = wrap && [...wrap.querySelectorAll("*")].find((n) => n.children.length === 0 && /^封面截取$/.test((n.textContent || "").trim()));
+      const title =
+        wrap &&
+        [...wrap.querySelectorAll("*")].find(
+          (n) =>
+            n.children.length === 0 &&
+            /^(?:封面截取|竖版封面|横版封面|封面预览)/.test((n.textContent || "").trim())
+        );
       if (!title) return null;
       const r = title.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return null;
@@ -1703,9 +1972,158 @@ async function dismissBjhSuggestionInModal(page) {
   }
 }
 
+async function confirmBjhCoverModal(page, { logTag = "封面", onStage } = {}) {
+  const clickFn = buildBjhPageFn(
+    clickBjhCoverModalConfirm.toString(),
+    "return fn(document, cfg);"
+  );
+  // 只认可见封面弹窗；点「确定」用真实鼠标，弹窗没关就收起浮层再点，最多 4 次。
+  let clickedOnce = false;
+  let closed = false;
+  for (let attempt = 1; attempt <= 4 && !closed; attempt++) {
+    await page.waitForTimeout(attempt === 1 ? 800 : 1500);
+    if (attempt > 1) await dismissBjhSuggestionInModal(page);
+    const target = await page.evaluate(locateBjhCoverModalConfirm);
+    if (target && target.ok) {
+      clickedOnce = true;
+      await page.mouse.click(target.x, target.y);
+      console.log(`[bjh][cover] 第 ${attempt} 次真实点击${logTag}弹窗「确定」`);
+    } else if (target && target.reason === "no-confirm") {
+      // 封面弹窗在但按钮文本没对上：退回旧的按文本点击（只在确有封面弹窗时）。
+      const clicked = await page.evaluate(clickFn, BJH_COVER_SELECTORS);
+      if (clicked && clicked.clicked) clickedOnce = true;
+      console.log(
+        `[bjh][cover] 第 ${attempt} 次按文本点击「确定」 定位=${target && target.reason} clicked=${!!(clicked && clicked.clicked)}`
+      );
+    } else {
+      // 没有可见封面弹窗或「确定」禁用：不点任何其它弹窗，等下一轮。
+      console.log(`[bjh][cover] 第 ${attempt} 次未点击 定位=${target && target.reason}`);
+    }
+    const gone = Date.now() + 2500;
+    while (Date.now() < gone) {
+      if (!(await page.evaluate(isBjhCoverModalOpen))) {
+        closed = true;
+        break;
+      }
+      await page.waitForTimeout(250);
+    }
+  }
+  if (!clickedOnce) {
+    throw new Error("封面对话框里没有文字为「确定」的按钮");
+  }
+  if (typeof onStage === "function") onStage("closed");
+  if (!closed) {
+    await page.waitForFunction(isBjhCoverModalOpenNegated, {
+      timeout: BJH_COVER_MODAL_GONE_MS,
+    });
+  }
+}
+
+async function findBjhCoverBoxInput(page, boxIndex) {
+  if (typeof page.evaluateHandle === "function") {
+    try {
+      const handle = await page.evaluateHandle(
+        (cfg, idx) => {
+          const form = document.querySelector(cfg.formCoverSelector || ".form-cover");
+          if (!form) return null;
+          const boxes = form.querySelectorAll(
+            cfg.coverContainerSelector || '[class*="cover-container"]'
+          );
+          const box = boxes && boxes[idx];
+          if (!box) return null;
+          return (
+            box.querySelector(cfg.coverFileInputSelector || 'input[name="media"][type="file"]') ||
+            box.querySelector('input[type="file"]') ||
+            null
+          );
+        },
+        BJH_COVER_SELECTORS,
+        boxIndex
+      );
+      const el = handle && typeof handle.asElement === "function" ? handle.asElement() : null;
+      if (el && typeof el.uploadFile === "function") return el;
+    } catch (_) {
+      /* 回退到 $$ 查询 */
+    }
+  }
+  if (typeof page.$$ === "function") {
+    const inputs = await page.$$(BJH_COVER_SELECTORS.horizontalCoverInputSelector);
+    const cand = inputs && inputs[boxIndex];
+    if (cand && typeof cand.uploadFile === "function") return cand;
+  }
+  // 兜底（仅第 2 个竖版槽位）：横版落成后若第 2 个槽位把 input 收进「更换封面」交互层，先点击槽位触发后再查 input
+  if (boxIndex === 1 && typeof page.evaluate === "function" && typeof page.evaluateHandle === "function") {
+    try {
+      const triggered = await page.evaluate((cfg) => {
+        const form = document.querySelector(cfg.formCoverSelector || ".form-cover");
+        if (!form) return false;
+        const boxes = form.querySelectorAll(
+          cfg.coverContainerSelector || '[class*="cover-container"]'
+        );
+        const box = boxes && boxes[1];
+        if (!box) return false;
+        const trigger =
+          box.querySelector('[data-testid="select-cover"]') ||
+          Array.from(box.querySelectorAll("button, span, a, div")).find((n) =>
+            /更换封面|选择封面|编辑封面|上传封面/.test(String(n.textContent || "").replace(/\s+/g, ""))
+          ) ||
+          box;
+        if (trigger && typeof trigger.click === "function") {
+          trigger.click();
+          return true;
+        }
+        return false;
+      }, BJH_COVER_SELECTORS);
+      if (triggered) {
+        await page.waitForTimeout(600);
+        const retryHandle = await page.evaluateHandle((cfg) => {
+          const form = document.querySelector(cfg.formCoverSelector || ".form-cover");
+          const boxes = form
+            ? form.querySelectorAll(cfg.coverContainerSelector || '[class*="cover-container"]')
+            : [];
+          const box = boxes && boxes[1];
+          if (box) {
+            const inp =
+              box.querySelector(cfg.coverFileInputSelector || 'input[name="media"][type="file"]') ||
+              box.querySelector('input[type="file"]');
+            if (inp) return inp;
+          }
+          const modals = Array.from(
+            document.querySelectorAll(cfg.modalSelector || ".cheetah-modal-wrap")
+          ).filter((w) => {
+            const r = w.getBoundingClientRect();
+            const st = getComputedStyle(w);
+            return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden";
+          });
+          const activeModal = modals[modals.length - 1];
+          if (activeModal) {
+            return (
+              activeModal.querySelector(
+                cfg.coverFileInputSelector || 'input[name="media"][type="file"]'
+              ) || activeModal.querySelector('input[type="file"]')
+            );
+          }
+          return null;
+        }, BJH_COVER_SELECTORS);
+        const el =
+          retryHandle && typeof retryHandle.asElement === "function"
+            ? retryHandle.asElement()
+            : null;
+        if (el && typeof el.uploadFile === "function") return el;
+      }
+    } catch (_) {
+      /* 由外层按缺失处理 */
+    }
+  }
+  return null;
+}
+
 /**
- * 有 coverPathH 或 coverPath：生成 1920×1080，上传到第 1 个 cover-container 的
- * input[name=media]，等封面对话框，点「确定」，再等横版封面落成。
+ * 百家号自定义封面（双槽位：横版 16:9 + 竖版 3:4）：
+ * 1) 横版 16:9：有 coverPathH 优先用 coverPathH（已是 1920×1080 直接透传，否则归一/补边为 1920×1080），
+ *    无 coverPathH 用 coverPath 生成 1920×1080；上传到第 1 个 cover-container，确认弹窗并等横版落成。
+ * 2) 竖版 3:4：当提供了 coverPath 时，归一为 1080×1440 后上传到第 2 个 cover-container，
+ *    确认弹窗并等第 2 个槽位 img 相对上传前更新（避免保留平台按横版自动裁切的错图）。
  * 任一步失败抛「阶段=…」，不点发布、不带 noRetry。
  */
 export async function setBjhCustomCover(page, paths, options) {
@@ -1719,6 +2137,10 @@ export async function setBjhCustomCover(page, paths, options) {
       : BJH_CUSTOM_COVER_READY_TIMEOUT_MS;
   const intervalMs =
     options && options.intervalMs != null ? options.intervalMs : 500;
+  const modalAppearMs =
+    options && options.modalAppearMs != null
+      ? options.modalAppearMs
+      : BJH_COVER_MODAL_APPEAR_MS;
   let stage = "生成封面";
   try {
     const resolved = await resolveBjh16x9CoverFile({ coverPath, coverPathH });
@@ -1727,15 +2149,14 @@ export async function setBjhCustomCover(page, paths, options) {
     }
     const uploadPath = path.resolve(resolved.coverPath);
     console.log(
-      `[bjh][cover] 上传自定义封面 source=${resolved.sourceKind} generated=${!!resolved.generated} file=${uploadPath}`
+      `[bjh][cover] 上传横版自定义封面(16:9) source=${resolved.sourceKind} generated=${!!resolved.generated} file=${uploadPath}`
     );
 
     stage = "上传封面";
     // 真机 2026-12-02：简介里的话题联想下拉（# 善有善报 # …）浮在封面弹窗上，
     // 「确定」点了弹窗不关。先让输入框失焦、按 Esc 收起下拉（此时还没有弹窗）。
     await dismissBjhFloatingPopups(page);
-    const inputs = await page.$$(BJH_COVER_SELECTORS.horizontalCoverInputSelector);
-    const input = inputs && inputs[0];
+    const input = await findBjhCoverBoxInput(page, 0);
     if (!input || typeof input.uploadFile !== "function") {
       throw new Error("未找到横版封面 input[name=media]");
     }
@@ -1744,62 +2165,121 @@ export async function setBjhCustomCover(page, paths, options) {
     stage = "等待封面对话框";
     await page.waitForSelector(BJH_COVER_SELECTORS.modalSelector, {
       visible: true,
-      timeout: BJH_COVER_MODAL_APPEAR_MS,
+      timeout: modalAppearMs,
     });
 
     stage = "确认封面";
-    const clickFn = buildBjhPageFn(
-      clickBjhCoverModalConfirm.toString(),
-      "return fn(document, cfg);"
-    );
-    // 只认含「封面截取」的弹窗；点「确定」用真实鼠标，弹窗没关就收起浮层再点，最多 4 次。
-    let clickedOnce = false;
-    let closed = false;
-    for (let attempt = 1; attempt <= 4 && !closed; attempt++) {
-      await page.waitForTimeout(attempt === 1 ? 800 : 1500);
-      if (attempt > 1) await dismissBjhSuggestionInModal(page);
-      const target = await page.evaluate(locateBjhCoverModalConfirm);
-      if (target && target.ok) {
-        clickedOnce = true;
-        await page.mouse.click(target.x, target.y);
-        console.log(`[bjh][cover] 第 ${attempt} 次真实点击封面弹窗「确定」`);
-      } else if (target && target.reason === "no-confirm") {
-        // 封面弹窗在但按钮文本没对上：退回旧的按文本点击（只在确有封面弹窗时）。
-        const clicked = await page.evaluate(clickFn, BJH_COVER_SELECTORS);
-        if (clicked && clicked.clicked) clickedOnce = true;
-        console.log(
-          `[bjh][cover] 第 ${attempt} 次按文本点击「确定」 定位=${target && target.reason} clicked=${!!(clicked && clicked.clicked)}`
-        );
-      } else {
-        // 没有可见封面弹窗或「确定」禁用：不点任何其它弹窗，等下一轮。
-        console.log(`[bjh][cover] 第 ${attempt} 次未点击 定位=${target && target.reason}`);
-      }
-      const gone = Date.now() + 2500;
-      while (Date.now() < gone) {
-        if (!(await page.evaluate(isBjhCoverModalOpen))) {
-          closed = true;
-          break;
-        }
-        await page.waitForTimeout(250);
-      }
-    }
-    if (!clickedOnce) {
-      throw new Error("封面对话框里没有文字为「确定」的按钮");
-    }
-
-    stage = "封面对话框关闭";
-    if (!closed) {
-      await page.waitForFunction(isBjhCoverModalOpenNegated, {
-        timeout: BJH_COVER_MODAL_GONE_MS,
-      });
-    }
+    await confirmBjhCoverModal(page, {
+      logTag: "封面",
+      onStage: (s) => {
+        if (s === "closed") stage = "封面对话框关闭";
+      },
+    });
 
     stage = "横版封面落成";
-    return await waitForBjhHorizontalCover(page, {
+    const horizontalState = await waitForBjhHorizontalCover(page, {
       timeoutMs: readyTimeoutMs,
       intervalMs,
       createError: () => createBjhCustomCoverFailedError(stage),
     });
+
+    // 若未提供竖版封面 coverPath（只传了 coverPathH），仅设横版即返回
+    if (!coverPath) {
+      return horizontalState;
+    }
+
+    // 第 2 步：上传 3:4 竖版封面到第 2 个 cover-container
+    stage = "准备竖版封面";
+    const verticalResolved = await resolveBjh3x4CoverFile({ coverPath });
+    if (!verticalResolved.ok || !verticalResolved.coverPath) {
+      throw new Error(verticalResolved.reason || "准备 3:4 竖版封面失败");
+    }
+    const verticalUploadPath = path.resolve(verticalResolved.coverPath);
+
+    stage = "上传竖版封面";
+    const verticalInput = await findBjhCoverBoxInput(page, 1);
+    if (!verticalInput || typeof verticalInput.uploadFile !== "function") {
+      if (!coverPathH) {
+        // 仅传单张 coverPath 且页面/测试环境没有第 2 个封面槽位时，不阻断已有横版流程
+        console.log("[bjh][cover] 未检测到第 2 个竖版封面槽位，保持已落成的横版封面");
+        return horizontalState;
+      }
+      throw new Error("未找到竖版封面(3:4)第 2 个 input[name=media]");
+    }
+
+    // 记录上传竖版前第 2 个槽位已有 src（横版确认后平台会自动回填一张裁切图到第 2 槽位）
+    const checkVerticalFn = buildBjhPageFn(
+      bjhVerticalCoverReadyState.toString(),
+      "return fn(document, cfg);"
+    );
+    let beforeVerticalSrc = "";
+    try {
+      const beforeVertical = await page.evaluate(checkVerticalFn, BJH_COVER_SELECTORS);
+      beforeVerticalSrc = (beforeVertical && beforeVertical.primarySrc) || "";
+    } catch (_) {
+      beforeVerticalSrc = "";
+    }
+
+    console.log(
+      `[bjh][cover] 上传竖版自定义封面(3:4) normalized=${!!verticalResolved.normalized} file=${verticalUploadPath}`
+    );
+    await dismissBjhFloatingPopups(page);
+    await verticalInput.uploadFile(verticalUploadPath);
+
+    stage = "等待竖版封面对话框";
+    let verticalModalAppeared = false;
+    let verticalDirectUpdated = false;
+    const modalDeadline = Date.now() + Math.max(0, modalAppearMs);
+    while (true) {
+      if (await page.evaluate(isBjhCoverModalOpen)) {
+        verticalModalAppeared = true;
+        break;
+      }
+      try {
+        const curV = await page.evaluate(checkVerticalFn, BJH_COVER_SELECTORS);
+        if (
+          curV &&
+          curV.ready &&
+          curV.primarySrc &&
+          curV.primarySrc !== beforeVerticalSrc
+        ) {
+          verticalDirectUpdated = true;
+          break;
+        }
+      } catch (_) {
+        /* 忽略瞬态查询异常 */
+      }
+      if (Date.now() >= modalDeadline) break;
+      await page.waitForTimeout(200);
+    }
+
+    if (verticalModalAppeared) {
+      stage = "确认竖版封面";
+      await confirmBjhCoverModal(page, {
+        logTag: "竖版封面",
+        onStage: (s) => {
+          if (s === "closed") stage = "竖版封面对话框关闭";
+        },
+      });
+    } else if (verticalDirectUpdated) {
+      console.log("[bjh][cover] 竖版封面上传后直接落成（未弹出裁剪框）");
+    } else {
+      throw new Error("上传竖版封面后未见封面裁剪弹窗，且槽位图片未更新");
+    }
+
+    stage = "竖版封面落成";
+    const verticalState = await waitForBjhVerticalCover(page, {
+      previousSrc: beforeVerticalSrc,
+      timeoutMs: readyTimeoutMs,
+      intervalMs,
+      createError: () => createBjhCustomCoverFailedError(stage),
+    });
+
+    return {
+      ...horizontalState,
+      verticalReady: !!verticalState.ready,
+      verticalSrc: verticalState.primarySrc || "",
+    };
   } catch (e) {
     if (e && e.bjhCoverNotReady) throw e;
     console.warn(

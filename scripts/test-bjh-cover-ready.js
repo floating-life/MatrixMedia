@@ -752,6 +752,271 @@ async function testSetCustomCoverAndSmartWait() {
   console.log("✓ 自定义封面上传后点确定；未落成与没输入框都带阶段；智能推荐超时可重试");
 }
 
+async function testDualCoverHorizontalAndVertical() {
+  const tmp = fs.mkdtempSync(path.join(root, "test/.cache/bjh-dual-cover-"));
+  const cover169 = path.join(tmp, "cover-16x9.jpg");
+  const cover34 = path.join(tmp, "cover-3x4.jpg");
+  fs.writeFileSync(cover169, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+  fs.writeFileSync(cover34, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+
+  const PIC_H = "https://baijiahao.baidu.com/bjh/picproxy?param=custom_16x9";
+  const PIC_AUTO_V = "https://baijiahao.baidu.com/bjh/picproxy?param=auto_cropped_from_16x9";
+  const PIC_CUSTOM_V = "https://baijiahao.baidu.com/bjh/picproxy?param=custom_3x4";
+
+  // 1) 双封面完整链路：上传 16:9 后平台同时回填竖版槽位为 auto_cropped，随后上传 3:4 覆盖竖版槽位
+  {
+    const hImg = el("img", { src: "", w: 221, h: 130 });
+    const vImg = el("img", { src: "", w: 93, h: 130 });
+    const modal = el("div", { class: "cheetah-modal-wrap", w: 0, h: 0 });
+    let activeSlot = "";
+    const uploaded = [];
+    const confirmBtn = el("button", {
+      class: "cheetah-btn cheetah-btn-primary",
+      text: "确定",
+      w: 80,
+      h: 32,
+      onClick() {
+        modal.rect = { ...modal.rect, width: 0, height: 0 };
+        if (activeSlot === "h") {
+          hImg.attrs.src = PIC_H;
+          // 还原 2026-12-01 真机行为：上传横版封面后，平台自动往第 2 个槽位回填裁切图
+          vImg.attrs.src = PIC_AUTO_V;
+        } else if (activeSlot === "v") {
+          vImg.attrs.src = PIC_CUSTOM_V;
+        }
+      },
+    });
+    modal.append(el("span", { text: "封面截取" }), confirmBtn);
+    const doc = el("document", {}, [
+      horizontalForm({ horizontal: [hImg], vertical: [vImg] }),
+      modal,
+    ]);
+    const page = {
+      async $$(sel) {
+        if (String(sel).includes('name="media"')) {
+          return [
+            {
+              async uploadFile(file) {
+                activeSlot = "h";
+                uploaded.push({ slot: "h", file });
+                modal.rect = { x: 0, y: 0, left: 0, top: 0, width: 640, height: 420 };
+              },
+            },
+            {
+              async uploadFile(file) {
+                activeSlot = "v";
+                uploaded.push({ slot: "v", file });
+                modal.rect = { x: 0, y: 0, left: 0, top: 0, width: 640, height: 420 };
+              },
+            },
+          ];
+        }
+        return [];
+      },
+      async waitForSelector(sel, opts = {}) {
+        const node = doc.querySelector(sel);
+        const box = node && node.getBoundingClientRect();
+        if (box && box.width > 0 && box.height > 0) return node;
+        throw new Error(`timeout ${sel}`);
+      },
+      async evaluate(fn, ...args) {
+        const restore = installDocument(doc);
+        try {
+          return fn(...args);
+        } finally {
+          restore();
+        }
+      },
+      async waitForTimeout() {},
+      keyboard: { async press() {} },
+      async waitForFunction(fn) {
+        if (await this.evaluate(fn)) return true;
+        throw new Error("timeout waitForFunction");
+      },
+      mouse: {
+        async click(x, y) {
+          const r = confirmBtn.getBoundingClientRect();
+          if (x === r.x + r.width / 2 && y === r.y + r.height / 2) confirmBtn.click();
+        },
+      },
+    };
+
+    const state = await bjh.setBjhCustomCover(
+      page,
+      { coverPathH: cover169, coverPath: cover34 },
+      { readyTimeoutMs: 1000, intervalMs: 0, modalAppearMs: 500 }
+    );
+    assert.strictEqual(state.ready, true);
+    assert.strictEqual(state.verticalReady, true);
+    assert.strictEqual(state.verticalSrc, PIC_CUSTOM_V);
+    assert.strictEqual(confirmBtn.clicked, 2);
+    assert.deepStrictEqual(
+      uploaded.map((u) => [u.slot, path.basename(u.file)]),
+      [
+        ["h", "cover-16x9.jpg"],
+        ["v", "cover-3x4.jpg"],
+      ]
+    );
+  }
+
+  // 2) 竖版确认后槽位 src 未相对自动回填旧图变化 → 必须报错（阶段=竖版封面落成），不得静默放行
+  {
+    const hImg = el("img", { src: "", w: 221, h: 130 });
+    const vImg = el("img", { src: "", w: 93, h: 130 });
+    const modal = el("div", { class: "cheetah-modal-wrap", w: 0, h: 0 });
+    let activeSlot = "";
+    const confirmBtn = el("button", {
+      class: "cheetah-btn cheetah-btn-primary",
+      text: "确定",
+      w: 80,
+      h: 32,
+      onClick() {
+        modal.rect = { ...modal.rect, width: 0, height: 0 };
+        if (activeSlot === "h") {
+          hImg.attrs.src = PIC_H;
+          vImg.attrs.src = PIC_AUTO_V;
+        }
+        // activeSlot === "v" 时故意不改 vImg.src
+      },
+    });
+    modal.append(el("span", { text: "竖版封面预览" }), confirmBtn);
+    const doc = el("document", {}, [
+      horizontalForm({ horizontal: [hImg], vertical: [vImg] }),
+      modal,
+    ]);
+    const stuckVPage = {
+      async $$(sel) {
+        if (String(sel).includes('name="media"')) {
+          return [
+            {
+              async uploadFile() {
+                activeSlot = "h";
+                modal.rect = { x: 0, y: 0, left: 0, top: 0, width: 640, height: 420 };
+              },
+            },
+            {
+              async uploadFile() {
+                activeSlot = "v";
+                modal.rect = { x: 0, y: 0, left: 0, top: 0, width: 640, height: 420 };
+              },
+            },
+          ];
+        }
+        return [];
+      },
+      async waitForSelector(sel) {
+        return doc.querySelector(sel);
+      },
+      async evaluate(fn, ...args) {
+        const restore = installDocument(doc);
+        try {
+          return fn(...args);
+        } finally {
+          restore();
+        }
+      },
+      async waitForTimeout() {},
+      keyboard: { async press() {} },
+      async waitForFunction(fn) {
+        if (await this.evaluate(fn)) return true;
+        throw new Error("timeout");
+      },
+      mouse: {
+        async click(x, y) {
+          const r = confirmBtn.getBoundingClientRect();
+          if (x === r.x + r.width / 2 && y === r.y + r.height / 2) confirmBtn.click();
+        },
+      },
+    };
+    let caught = null;
+    try {
+      await bjh.setBjhCustomCover(
+        stuckVPage,
+        { coverPathH: cover169, coverPath: cover34 },
+        { readyTimeoutMs: 0, intervalMs: 0, modalAppearMs: 500 }
+      );
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught);
+    assert.strictEqual(
+      caught.message,
+      "百家号自定义封面设置失败（阶段=竖版封面落成），未点击发布，可安全重发"
+    );
+    assert.strictEqual(bjh.isBjhNoRetryError(caught), false);
+  }
+
+  // 3) 显式同时传了横+竖封面但缺少第 2 个 input → 报「阶段=上传竖版封面」
+  {
+    const hImg = el("img", { src: "", w: 221, h: 130 });
+    const modal = el("div", { class: "cheetah-modal-wrap", w: 0, h: 0 });
+    const confirmBtn = el("button", {
+      class: "cheetah-btn cheetah-btn-primary",
+      text: "确定",
+      w: 80,
+      h: 32,
+      onClick() {
+        modal.rect = { ...modal.rect, width: 0, height: 0 };
+        hImg.attrs.src = PIC_H;
+      },
+    });
+    modal.append(el("span", { text: "封面截取" }), confirmBtn);
+    const doc = el("document", {}, [horizontalForm({ horizontal: [hImg] }), modal]);
+    const singleInputPage = {
+      async $$() {
+        return [
+          {
+            async uploadFile() {
+              modal.rect = { x: 0, y: 0, left: 0, top: 0, width: 640, height: 420 };
+            },
+          },
+        ];
+      },
+      async waitForSelector(sel) {
+        return doc.querySelector(sel);
+      },
+      async evaluate(fn, ...args) {
+        const restore = installDocument(doc);
+        try {
+          return fn(...args);
+        } finally {
+          restore();
+        }
+      },
+      async waitForTimeout() {},
+      keyboard: { async press() {} },
+      async waitForFunction(fn) {
+        if (await this.evaluate(fn)) return true;
+        throw new Error("timeout");
+      },
+      mouse: {
+        async click(x, y) {
+          const r = confirmBtn.getBoundingClientRect();
+          if (x === r.x + r.width / 2 && y === r.y + r.height / 2) confirmBtn.click();
+        },
+      },
+    };
+    let caught = null;
+    try {
+      await bjh.setBjhCustomCover(
+        singleInputPage,
+        { coverPathH: cover169, coverPath: cover34 },
+        { readyTimeoutMs: 500, intervalMs: 0, modalAppearMs: 500 }
+      );
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught);
+    assert.strictEqual(
+      caught.message,
+      "百家号自定义封面设置失败（阶段=上传竖版封面），未点击发布，可安全重发"
+    );
+  }
+
+  fs.rmSync(tmp, { recursive: true, force: true });
+  console.log("✓ 百家号 16:9 横版 + 3:4 竖版双槽位上传、覆盖自动回填图与失败阶段校验通过");
+}
+
 (async () => {
   testFourCases();
   testEmptyDataPlaceholderAndThumb();
@@ -760,6 +1025,7 @@ async function testSetCustomCoverAndSmartWait() {
   testSelectorComment();
   testCustomCoverErrorShape();
   await testSetCustomCoverAndSmartWait();
+  await testDualCoverHorizontalAndVertical();
   console.log("test-bjh-cover-ready: ok");
 })().catch((err) => {
   console.error(err);

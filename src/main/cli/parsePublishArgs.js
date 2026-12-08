@@ -1300,6 +1300,32 @@ function extractSharedPublishBody(body) {
   return shared;
 }
 
+const COVER_BODY_KEYS = ["cover", "coverPath", "cover-path"];
+const HORIZONTAL_COVER_BODY_KEYS = [
+  "horizontalCover",
+  "horizontalCoverPath",
+  "coverHorizontal",
+  "horizontal-cover",
+  "horizontal-cover-path",
+  "cover-horizontal",
+  "coverPathH",
+  "coverH",
+  "cover-h",
+  "cover-path-h",
+];
+
+function cleanOverriddenAliasKeys(merged, target, keys) {
+  const targetHasAny = keys.some(
+    (k) => Object.prototype.hasOwnProperty.call(target, k) && target[k] !== undefined
+  );
+  if (!targetHasAny) return;
+  for (const k of keys) {
+    if (!Object.prototype.hasOwnProperty.call(target, k) || target[k] === undefined) {
+      delete merged[k];
+    }
+  }
+}
+
 function mergePublishBody(shared, target) {
   const sharedPlatformOptions =
     shared.platformOptions && typeof shared.platformOptions === "object"
@@ -1321,6 +1347,10 @@ function mergePublishBody(shared, target) {
     ...target,
     ...(Object.keys(platformOptions).length > 0 ? { platformOptions } : {}),
   };
+  // 多平台目标子对象显式传了封面/横封面字段时，清掉从 shared 继承来的其它别名键，
+  // 防止例如 target.coverPath 被 shared.cover 遮蔽，也允许传空串取消某平台的横封面。
+  cleanOverriddenAliasKeys(merged, target, COVER_BODY_KEYS);
+  cleanOverriddenAliasKeys(merged, target, HORIZONTAL_COVER_BODY_KEYS);
   // 多平台目标子对象显式传了 title 且自身未传分平台标题映射时，
   // 不让顶层 shared.titleByPlatform 反向覆盖 target 的显式标题；
   // 子目标传了自身映射时清掉顶层其他别名键防止被遮蔽；

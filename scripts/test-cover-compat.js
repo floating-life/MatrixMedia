@@ -578,6 +578,35 @@ async function main() {
       fake169v.calls.resize.some((r) => r.width === 810 && r.height === 1080)
     );
     created.push(gen169v.coverPath);
+
+    // 15b) 已是 1920×1080 jpg/png：免重编码透传，不走模糊补边
+    const exact169 = path.join(workDir, "exact-16x9.png");
+    fs.writeFileSync(exact169, makeFileBuf(PNG_MAGIC));
+    const fake169Exact = makeFakeNativeImage(1920, 1080);
+    const gen169Exact = await generate16x9CoverFromSource(exact169, {
+      nativeImage: fake169Exact,
+    });
+    assert.strictEqual(gen169Exact.ok, true);
+    assert.strictEqual(gen169Exact.coverPath, exact169);
+    assert.strictEqual(gen169Exact.generated, false);
+    assert.strictEqual(gen169Exact.passthrough, true);
+    assert.strictEqual(fake169Exact.calls.resize.length, 0);
+    assert.strictEqual(fake169Exact.calls.createFromBitmap.length, 0);
+
+    // 15c) 1280×720（标准 16:9 非 1920 宽）：直接等比缩放到 1920×1080，不走模糊补边
+    const hd720 = path.join(workDir, "hd720.jpg");
+    fs.writeFileSync(hd720, makeFileBuf(JPEG_MAGIC));
+    const fake720 = makeFakeNativeImage(1280, 720, { withBitmap: false });
+    const gen720 = await generate16x9CoverFromSource(hd720, {
+      nativeImage: fake720,
+    });
+    assert.strictEqual(gen720.ok, true);
+    assert.strictEqual(gen720.generated, true);
+    assert.strictEqual(fake720.calls.createFromBitmap.length, 0);
+    assert.deepStrictEqual(fake720.calls.resize, [
+      { width: 1920, height: 1080, quality: "best" },
+    ]);
+    created.push(gen720.coverPath);
     console.log("generate16x9CoverFromSource passed");
   } finally {
     for (const f of created) {

@@ -603,12 +603,8 @@ export async function generate16x9CoverFromSource(sourcePath, opts = {}) {
     }
 
     const nativeImage = opts.nativeImage || loadNativeImage();
-    if (
-      !nativeImage ||
-      typeof nativeImage.createFromBuffer !== "function" ||
-      typeof nativeImage.createFromBitmap !== "function"
-    ) {
-      return fail("无可用 nativeImage（需 Electron 环境且支持 createFromBitmap）");
+    if (!nativeImage || typeof nativeImage.createFromBuffer !== "function") {
+      return fail("无可用 nativeImage（需 Electron 环境且支持 createFromBuffer）");
     }
 
     const srcBuf = fs.readFileSync(sourcePath);
@@ -620,6 +616,61 @@ export async function generate16x9CoverFromSource(sourcePath, opts = {}) {
     const layout = compute16x9CoverLayout(srcW, srcH, targetW, targetH);
     if (!layout) {
       return fail(`封面尺寸异常: ${srcW}×${srcH}`);
+    }
+
+    // 已是目标 16:9 尺寸（如 1920×1080）的 jpg/png：免重编码透传，保画质且避免无谓合成
+    if (
+      srcW === layout.targetW &&
+      srcH === layout.targetH &&
+      (isJpeg(srcBuf) || isPng(srcBuf))
+    ) {
+      return {
+        ok: true,
+        coverPath: sourcePath,
+        generated: false,
+        passthrough: true,
+        layout,
+      };
+    }
+
+    // 已是 16:9 比例但分辨率不同（如 1280×720 / 2560×1440）：直接等比缩放到 1920×1080，无需模糊补边
+    if (
+      layout.fgW === layout.targetW &&
+      layout.fgH === layout.targetH &&
+      layout.fgX === 0 &&
+      layout.fgY === 0
+    ) {
+      const resized = img.resize({
+        width: layout.targetW,
+        height: layout.targetH,
+        quality: "best",
+      });
+      if (!resized || resized.isEmpty()) {
+        return fail("16:9 等比缩放失败");
+      }
+      const jpg = resized.toJPEG(92);
+      if (!jpg || !jpg.length) {
+        return fail("16:9 封面 JPEG 编码失败");
+      }
+      const outPath = tempCoverPath(
+        sourcePath,
+        stat,
+        `blbl${layout.targetW}x${layout.targetH}`
+      );
+      fs.writeFileSync(outPath, jpg);
+      console.log(
+        `[cover-compat] 16:9 封面已等比归一 ${srcW}×${srcH} → ${layout.targetW}×${layout.targetH} (jpg): ${outPath}`
+      );
+      return {
+        ok: true,
+        coverPath: outPath,
+        generated: true,
+        layout,
+      };
+    }
+
+    if (typeof nativeImage.createFromBitmap !== "function") {
+      return fail("无可用 nativeImage（需 Electron 环境且支持 createFromBitmap）");
     }
 
     let bgWork = img;
