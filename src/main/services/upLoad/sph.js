@@ -419,6 +419,10 @@ export const SPH_VERTICAL_COVER_SELECTORS = Object.freeze({
   ],
   dialogSelector: ".weui-desktop-dialog",
   dialogKeywords: ["编辑封面", "个人主页卡片", "更换封面", "上传封面"],
+  reusePopoverSelectors: [".ant-popover", '[class*="popover"]', '[role="tooltip"]'],
+  reusePopoverKeywords: ["使用此素材作为封面", "使用此素材"],
+  reusePopoverDirectEditTexts: ["直接编辑"],
+  reusePopoverAvoidTexts: ["使用素材", "发布", "发表", "删除", "取消"],
   uploadTabTexts: ["上传封面", "本地上传"],
   fileInputSelectors: [
     '.single-cover-uploader-wrap input[type="file"]',
@@ -751,6 +755,240 @@ export async function detectSphCoverSlots(page, { timeoutMs = 5000, intervalMs =
 }
 
 /**
+ * 等待视频号封面编辑弹窗（.weui-desktop-dialog）可见；
+ * 若视频号先弹出「使用此素材作为封面？」ant-popover 气泡（横屏视频设完 3:4 后点 4:3 时常见），
+ * 自动点击气泡里的「直接编辑」（绝不点「使用素材」），继续等待编辑弹窗打开。
+ */
+export async function waitForSphCoverDialog(
+  page,
+  cfg,
+  { timeoutMs = 15000, intervalMs = 350, logPrefix = "[sph]" } = {}
+) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let clickedDirectEditCount = 0;
+  let lastPopoverClickAt = 0;
+
+  while (true) {
+    const canClickPopover =
+      clickedDirectEditCount < 3 &&
+      (clickedDirectEditCount === 0 || Date.now() - lastPopoverClickAt >= 1000);
+
+    let step = { status: "waiting" };
+    try {
+      step = await page.evaluate(
+        (c, allowClick) => {
+          const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+          const isVisible = (el) => {
+            if (!el || typeof el.getBoundingClientRect !== "function") return false;
+            let cur = el;
+            while (cur) {
+              const cls = typeof cur.className === "string" ? cur.className : "";
+              if (cls.includes("ant-popover-hidden")) return false;
+              if (typeof getComputedStyle === "function") {
+                try {
+                  const st = getComputedStyle(cur);
+                  if (
+                    st &&
+                    (st.display === "none" ||
+                      st.visibility === "hidden" ||
+                      st.opacity === "0")
+                  ) {
+                    return false;
+                  }
+                } catch (_) {}
+              }
+              cur = cur.parentElement;
+            }
+            const r = el.getBoundingClientRect();
+            return !!(r && r.width > 0 && r.height > 0);
+          };
+
+          const app = document.querySelector(c.wujieHost);
+          const root = app && app.shadowRoot;
+          if (!root) return { status: "waiting" };
+
+          const isInsideDialog = (el) => {
+            let cur = el;
+            while (cur && cur !== root && cur !== document) {
+              const cls = typeof cur.className === "string" ? cur.className : "";
+              if (cls.includes("weui-desktop-dialog")) return true;
+              cur = cur.parentElement;
+            }
+            return false;
+          };
+
+          // 1. 封面编辑弹窗已可见则立即通过
+          for (const d of root.querySelectorAll(c.dialogSelector)) {
+            if (!isVisible(d)) continue;
+            const t = norm(d.textContent);
+            if ((c.dialogKeywords || []).some((kw) => t.includes(kw))) {
+              return { status: "dialog-open" };
+            }
+          }
+
+          if (!allowClick) return { status: "waiting" };
+
+          const popKeywords = c.reusePopoverKeywords || ["使用此素材作为封面", "使用此素材"];
+          const editTexts = c.reusePopoverDirectEditTexts || ["直接编辑"];
+          const avoidTexts = c.reusePopoverAvoidTexts || [
+            "使用素材",
+            "发布",
+            "发表",
+            "删除",
+            "取消",
+          ];
+          const popSelector = (
+            c.reusePopoverSelectors || [".ant-popover", '[class*="popover"]', '[role="tooltip"]']
+          ).join(",");
+
+          const resolveClickableButton = (el) => {
+            let target = el;
+            let cur = el;
+            for (let depth = 0; depth < 3 && cur; depth++) {
+              const tag = String(cur.tagName || "").toUpperCase();
+              const cls = String(cur.className || "");
+              const role = cur.getAttribute ? cur.getAttribute("role") : "";
+              const isBtn =
+                tag === "BUTTON" ||
+                tag === "A" ||
+                role === "button" ||
+                /\b(ant-btn|weui-desktop-btn)\b/.test(cls);
+              if (isBtn && editTexts.includes(norm(cur.textContent))) {
+                target = cur;
+                break;
+              }
+              cur = cur.parentElement;
+            }
+            return target;
+          };
+
+          const isSafeDirectEdit = (el) => {
+            if (!el || !isVisible(el) || isInsideDialog(el)) return false;
+            if (el.disabled || (el.getAttribute && el.getAttribute("aria-disabled") === "true")) {
+              return false;
+            }
+            const t = norm(el.textContent);
+            if (!editTexts.includes(t)) return false;
+            if (avoidTexts.some((bad) => t.includes(bad))) return false;
+            return true;
+          };
+
+          const roots = [root, document];
+
+          // 2. 优先匹配可见 popover 容器（排除 .ant-popover-open 槽位本身，只找含气泡文案的浮层）
+          for (const scope of roots) {
+            if (!scope || typeof scope.querySelectorAll !== "function") continue;
+            let boxes = [];
+            try {
+              boxes = Array.from(scope.querySelectorAll(popSelector));
+            } catch (_) {
+              boxes = [];
+            }
+            const matchedBoxes = boxes
+              .filter((box) => {
+                if (!isVisible(box) || isInsideDialog(box)) return false;
+                const cls = String(box.className || "");
+                if (cls.includes("cover-wrap") || cls.includes("cover-preview-wrap")) return false;
+                const t = norm(box.textContent);
+                if (!t || t.length > 240) return false;
+                return (
+                  popKeywords.some((kw) => t.includes(kw)) ||
+                  (t.includes("直接编辑") && t.includes("使用素材"))
+                );
+              })
+              .sort((a, b) => norm(a.textContent).length - norm(b.textContent).length);
+
+            for (const box of matchedBoxes) {
+              const primaryBtns = Array.from(
+                box.querySelectorAll('button,[role="button"],.weui-desktop-btn,.ant-btn,a')
+              );
+              const fallbackNodes = Array.from(box.querySelectorAll("span,div")).filter(
+                (n) => (n.children ? n.children.length : 0) <= 2
+              );
+              for (const cand of [...primaryBtns, ...fallbackNodes]) {
+                if (!isSafeDirectEdit(cand)) continue;
+                const target = resolveClickableButton(cand);
+                if (!isSafeDirectEdit(target)) continue;
+                target.click();
+                return {
+                  status: "clicked-direct-edit",
+                  strategy: scope === root ? "shadow-popover" : "document-popover",
+                  text: norm(box.textContent).slice(0, 80),
+                };
+              }
+            }
+          }
+
+          // 3. 兜底：不依赖 popover 类名，找可见「直接编辑」按钮且近层祖先含「使用此素材/使用素材」
+          for (const scope of roots) {
+            if (!scope || typeof scope.querySelectorAll !== "function") continue;
+            const cands = [
+              ...Array.from(
+                scope.querySelectorAll('button,[role="button"],.weui-desktop-btn,.ant-btn,a,span')
+              ),
+              ...Array.from(scope.querySelectorAll("div")).filter(
+                (n) => (n.children ? n.children.length : 0) <= 2
+              ),
+            ];
+            for (const cand of cands) {
+              if (!isSafeDirectEdit(cand)) continue;
+              let anc = cand.parentElement;
+              let hasReuseContext = false;
+              let ctxText = "";
+              for (let depth = 0; depth < 6 && anc && anc !== scope; depth++) {
+                const t = norm(anc.textContent);
+                if (t.length > 240) break;
+                if (
+                  isVisible(anc) &&
+                  (popKeywords.some((kw) => t.includes(kw)) || t.includes("使用素材"))
+                ) {
+                  hasReuseContext = true;
+                  ctxText = t.slice(0, 80);
+                  break;
+                }
+                anc = anc.parentElement;
+              }
+              if (!hasReuseContext) continue;
+              const target = resolveClickableButton(cand);
+              if (!isSafeDirectEdit(target)) continue;
+              target.click();
+              return {
+                status: "clicked-direct-edit",
+                strategy: scope === root ? "shadow-text-fallback" : "document-text-fallback",
+                text: ctxText,
+              };
+            }
+          }
+
+          return { status: "waiting" };
+        },
+        cfg,
+        canClickPopover
+      );
+    } catch (_) {
+      step = { status: "waiting" };
+    }
+
+    if (step && step.status === "dialog-open") {
+      return { ok: true, clickedDirectEditCount };
+    }
+    if (step && step.status === "clicked-direct-edit") {
+      clickedDirectEditCount += 1;
+      lastPopoverClickAt = Date.now();
+      console.log(
+        `${logPrefix} 检测到「使用此素材作为封面？」气泡，已点击「直接编辑」（第 ${clickedDirectEditCount} 次，策略=${step.strategy}）`
+      );
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Waiting failed: ${timeoutMs}ms exceeded`);
+    }
+    if (intervalMs > 0) {
+      await page.waitForTimeout(intervalMs).catch(() => {});
+    }
+  }
+}
+
+/**
  * 视频号自定义竖版封面（3:4，1080×1440）：
  * - 竖屏视频：点唯一槽位 .vertical-cover-wrap「个人主页和分享卡片(3:4)」
  * - 横屏视频：点左侧 3:4 槽位「个人主页卡片」（排除 .horizon-cover-wrap）
@@ -766,6 +1004,8 @@ export async function uploadSphCustomCover(
     alreadyNormalized = false,
     waitAfterUploadMs = 5000,
     pollTimeoutMs = 20000,
+    dialogTimeoutMs = 15000,
+    dialogIntervalMs = 350,
   } = {}
 ) {
   if (!coverPath || !fs.existsSync(coverPath)) {
@@ -971,25 +1211,13 @@ export async function uploadSphCustomCover(
       ).slice(0, 80)}）`
     );
 
-    // 等「编辑封面 / 编辑个人主页卡片」弹窗可见
+    // 等「编辑封面 / 编辑个人主页卡片」弹窗可见（如先弹「使用此素材作为封面？」气泡则自动点「直接编辑」）
     stage = "等待竖封面弹窗";
-    await page.waitForFunction(
-      (cfg) => {
-        const app = document.querySelector(cfg.wujieHost);
-        const root = app && app.shadowRoot;
-        if (!root) return false;
-        for (const d of root.querySelectorAll(cfg.dialogSelector)) {
-          const t = (d.textContent || "").replace(/\s+/g, "");
-          const r = d.getBoundingClientRect();
-          if (r.width > 0 && cfg.dialogKeywords.some((kw) => t.includes(kw))) {
-            return true;
-          }
-        }
-        return false;
-      },
-      { timeout: 15000 },
-      SPH_VERTICAL_COVER_SELECTORS
-    );
+    await waitForSphCoverDialog(page, SPH_VERTICAL_COVER_SELECTORS, {
+      timeoutMs: dialogTimeoutMs,
+      intervalMs: dialogIntervalMs,
+      logPrefix: "[sph]",
+    });
     await page.waitForTimeout(1200);
 
     // 切到「上传封面」
@@ -1100,6 +1328,38 @@ export async function uploadSphCustomCover(
       );
     }
     console.log("[sph] 封面弹窗已点「" + confirmed.label + "」");
+
+    // 兼容视频号两步弹窗（裁剪页「确定」→ 效果预览页「确认」）：若点完「确定」后弹窗仍在且出现「确认」，补点一次
+    if (confirmed.label === "确定") {
+      if (waitAfterUploadMs > 0) {
+        await page.waitForTimeout(Math.min(1200, waitAfterUploadMs));
+      }
+      const secondConfirmed = await page
+        .evaluate((cfg) => {
+          const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+          const app = document.querySelector(cfg.wujieHost);
+          const root = app && app.shadowRoot;
+          if (!root) return false;
+          const dlg = Array.from(root.querySelectorAll(cfg.dialogSelector)).find((d) => {
+            const t = norm(d.textContent);
+            const r = d.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && cfg.dialogKeywords.some((kw) => t.includes(kw));
+          });
+          if (!dlg) return false;
+          for (const b of dlg.querySelectorAll("button,.weui-desktop-btn,[role='button']")) {
+            const r = b.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && !b.disabled && norm(b.textContent) === "确认") {
+              b.click();
+              return true;
+            }
+          }
+          return false;
+        }, SPH_VERTICAL_COVER_SELECTORS)
+        .catch(() => false);
+      if (secondConfirmed) {
+        console.log("[sph] 裁剪后检测到二次确认按钮，已点击「确认」");
+      }
+    }
 
     // 轮询校验：弹窗已关 + 标记的 3:4 槽位图片 src 相对设置前变化
     stage = "校验竖封面生效";
@@ -1261,6 +1521,11 @@ export const SPH_HORIZONTAL_COVER_SELECTORS = Object.freeze({
   // 封面编辑弹窗
   dialogSelector: ".weui-desktop-dialog",
   dialogKeywords: ["编辑封面", "更换封面", "上传封面", "个人主页卡片", "分享卡片"],
+  // 视频号联动气泡（「使用此素材作为封面？」→ 点「直接编辑」进入独立编辑弹窗）
+  reusePopoverSelectors: [".ant-popover", '[class*="popover"]', '[role="tooltip"]'],
+  reusePopoverKeywords: ["使用此素材作为封面", "使用此素材"],
+  reusePopoverDirectEditTexts: ["直接编辑"],
+  reusePopoverAvoidTexts: ["使用素材", "发布", "发表", "删除", "取消"],
   // 弹窗内上传封面入口文案
   uploadTabTexts: ["上传封面", "本地上传"],
   // 文件输入框
@@ -1317,12 +1582,31 @@ async function dumpSphHorizontalCoverDiagnostics(page, stage, { data, window } =
           text: norm(d.textContent).slice(0, 160),
           outerHTML: String(d.outerHTML || "").slice(0, 600),
         }));
-      return { hasShadow: true, snippets, imgs, dialogs };
+      const popSel = (cfg.reusePopoverSelectors || [".ant-popover", '[class*="popover"]']).join(",");
+      const popovers = [];
+      for (const scope of [root, document]) {
+        if (!scope || typeof scope.querySelectorAll !== "function") continue;
+        for (const p of scope.querySelectorAll(popSel)) {
+          const cls = String(p.className || "");
+          if (cls.includes("ant-popover-hidden") || cls.includes("cover-wrap")) continue;
+          const r = p.getBoundingClientRect();
+          if (r.width < 20 || r.height < 20) continue;
+          popovers.push({
+            scope: scope === root ? "shadow" : "document",
+            cls: cls.slice(0, 80),
+            rect: { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) },
+            text: norm(p.textContent).slice(0, 160),
+          });
+          if (popovers.length >= 4) break;
+        }
+        if (popovers.length >= 4) break;
+      }
+      return { hasShadow: true, snippets, imgs, dialogs, popovers };
     }, SPH_HORIZONTAL_COVER_SELECTORS);
     console.warn(
       `[sph][cover-h][diag] stage=${stage} hasShadow=${diag.hasShadow} imgs=${JSON.stringify(
         diag.imgs
-      )} dialogs=${JSON.stringify(diag.dialogs)}`
+      )} dialogs=${JSON.stringify(diag.dialogs)} popovers=${JSON.stringify(diag.popovers || [])}`
     );
     console.warn(
       `[sph][cover-h][diag] stage=${stage} coverAreaHTML=${JSON.stringify(
@@ -1362,6 +1646,8 @@ export async function uploadSphHorizontalCover(
     alreadyNormalized = false,
     waitAfterUploadMs = 5000,
     pollTimeoutMs = 20000,
+    dialogTimeoutMs = 15000,
+    dialogIntervalMs = 350,
   } = {}
 ) {
   if (!coverPathH || !fs.existsSync(coverPathH)) {
@@ -1509,25 +1795,13 @@ export async function uploadSphHorizontalCover(
       ).slice(0, 80)}）`
     );
 
-    // 2. 等待编辑封面弹窗可见
+    // 2. 等待编辑封面弹窗可见（横屏视频设完 3:4 后点 4:3 时，微信常先弹「使用此素材作为封面？」气泡，自动点「直接编辑」）
     stage = "等待横封面弹窗";
-    await page.waitForFunction(
-      (cfg) => {
-        const app = document.querySelector(cfg.wujieHost);
-        const root = app && app.shadowRoot;
-        if (!root) return false;
-        for (const d of root.querySelectorAll(cfg.dialogSelector)) {
-          const t = (d.textContent || "").replace(/\s+/g, "");
-          const r = d.getBoundingClientRect();
-          if (r.width > 0 && cfg.dialogKeywords.some((kw) => t.includes(kw))) {
-            return true;
-          }
-        }
-        return false;
-      },
-      { timeout: 15000 },
-      SPH_HORIZONTAL_COVER_SELECTORS
-    );
+    await waitForSphCoverDialog(page, SPH_HORIZONTAL_COVER_SELECTORS, {
+      timeoutMs: dialogTimeoutMs,
+      intervalMs: dialogIntervalMs,
+      logPrefix: "[sph][cover-h]",
+    });
     await page.waitForTimeout(1000);
 
     // 3. 切到「上传封面」tab（若弹窗内未直接露出 file input）
@@ -1648,6 +1922,38 @@ export async function uploadSphHorizontalCover(
     }
     console.log(`[sph][cover-h] 横封面弹窗已点「${confirmed.label}」`);
 
+    // 兼容视频号两步弹窗（裁剪页「确定」→ 效果预览页「确认」）：若点完「确定」后弹窗仍在且出现「确认」，补点一次
+    if (confirmed.label === "确定") {
+      if (waitAfterUploadMs > 0) {
+        await page.waitForTimeout(Math.min(1200, waitAfterUploadMs));
+      }
+      const secondConfirmed = await page
+        .evaluate((cfg) => {
+          const norm = (t) => String(t || "").replace(/\s+/g, "").trim();
+          const app = document.querySelector(cfg.wujieHost);
+          const root = app && app.shadowRoot;
+          if (!root) return false;
+          const dlg = Array.from(root.querySelectorAll(cfg.dialogSelector)).find((d) => {
+            const t = norm(d.textContent);
+            const r = d.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && cfg.dialogKeywords.some((kw) => t.includes(kw));
+          });
+          if (!dlg) return false;
+          for (const b of dlg.querySelectorAll("button,.weui-desktop-btn,[role='button']")) {
+            const r = b.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && !b.disabled && norm(b.textContent) === "确认") {
+              b.click();
+              return true;
+            }
+          }
+          return false;
+        }, SPH_HORIZONTAL_COVER_SELECTORS)
+        .catch(() => false);
+      if (secondConfirmed) {
+        console.log("[sph][cover-h] 裁剪后检测到二次确认按钮，已点击「确认」");
+      }
+    }
+
     // 6. 严格校验：弹窗必须已关闭 且 横封面槽位 img src 相对设置前变化
     stage = "校验横封面生效";
     const deadline = Date.now() + Math.max(0, pollTimeoutMs);
@@ -1764,6 +2070,8 @@ export async function applySphDualCovers(
     detectIntervalMs = 500,
     waitAfterUploadMs = 5000,
     pollTimeoutMs = 20000,
+    dialogTimeoutMs = 15000,
+    dialogIntervalMs = 350,
     coverCompatImpl = coverCompat,
   } = {}
 ) {
@@ -1796,6 +2104,8 @@ export async function applySphDualCovers(
       alreadyNormalized: true,
       waitAfterUploadMs,
       pollTimeoutMs,
+      dialogTimeoutMs,
+      dialogIntervalMs,
     });
     console.log(
       "[sph][cover] 竖版单封面模式（个人主页和分享卡片(3:4)），已设置 3:4 封面，跳过 4:3 分享卡片"
@@ -1837,6 +2147,8 @@ export async function applySphDualCovers(
         alreadyNormalized: true,
         waitAfterUploadMs,
         pollTimeoutMs,
+        dialogTimeoutMs,
+        dialogIntervalMs,
       });
       verticalApplied = true;
     } catch (err) {
@@ -1856,6 +2168,8 @@ export async function applySphDualCovers(
       alreadyNormalized: true,
       waitAfterUploadMs,
       pollTimeoutMs,
+      dialogTimeoutMs,
+      dialogIntervalMs,
     });
     horizontalApplied = true;
   } else if (dualCovers.horizontalGenWarning) {

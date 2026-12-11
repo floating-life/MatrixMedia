@@ -541,8 +541,232 @@ async function testApplySphDualCovers() {
     assert.strictEqual(hImg.src, "https://finder.video.qq.com/new-share-4x3.jpg");
   }
 
+  // 3) 横屏双槽位 + 真实复现「使用此素材作为封面？」ant-popover 气泡 + 两步确认（裁剪确定→预览确认）
+  {
+    const uploads = [];
+    const vImg = el("img", {
+      class: "vertical-img-size cover-img-horizontal",
+      src: "https://finder.video.qq.com/old-home-2.jpg",
+      w: 74,
+      h: 98,
+    });
+    const hImg = el("img", {
+      class: "horizon-img-size",
+      src: "https://finder.video.qq.com/old-share-2.jpg",
+      w: 128,
+      h: 98,
+    });
+
+    const vDlg = el("div", { class: "weui-desktop-dialog", w: 0, h: 0 });
+    const vInput = el("input", {
+      type: "file",
+      accept: "image/jpeg,image/png",
+      uploadFile: async (p) => uploads.push({ dialog: "v", path: p }),
+    });
+    const vConfirm = el("button", {
+      class: "weui-desktop-btn",
+      text: "确认",
+      w: 80,
+      h: 32,
+      onClick() {
+        vDlg.rect.width = 0;
+        vDlg.rect.height = 0;
+        vImg.attrs.src = "https://finder.video.qq.com/new-home-3x4-2.jpg";
+      },
+    });
+    vDlg.append(
+      el("div", { text: "编辑个人主页卡片", w: 160, h: 24 }),
+      el("span", { text: "上传封面", w: 80, h: 24 }),
+      el("div", { class: "single-cover-uploader-wrap" }, [vInput]),
+      vConfirm
+    );
+
+    const hDlg = el("div", { class: "weui-desktop-dialog", w: 0, h: 0 });
+    const hInput = el("input", {
+      type: "file",
+      accept: "image/jpeg,image/png",
+      uploadFile: async (p) => uploads.push({ dialog: "h", path: p }),
+    });
+    const hFinalConfirm = el("button", {
+      class: "weui-desktop-btn",
+      text: "确认",
+      w: 0,
+      h: 0,
+      onClick() {
+        hDlg.rect.width = 0;
+        hDlg.rect.height = 0;
+        hImg.attrs.src = "https://finder.video.qq.com/new-share-4x3-2.jpg";
+      },
+    });
+    const hCropConfirm = el("button", {
+      class: "weui-desktop-btn",
+      text: "确定",
+      w: 80,
+      h: 32,
+      onClick() {
+        // 模拟两步弹窗：点「确定」后进入效果预览页，隐藏「确定」、露出「确认」
+        hCropConfirm.rect.width = 0;
+        hCropConfirm.rect.height = 0;
+        hFinalConfirm.rect.width = 80;
+        hFinalConfirm.rect.height = 32;
+      },
+    });
+    hDlg.append(
+      el("div", { text: "编辑分享卡片", w: 160, h: 24 }),
+      el("span", { text: "上传封面", w: 80, h: 24 }),
+      el("div", { class: "single-cover-uploader-wrap" }, [hInput]),
+      hCropConfirm,
+      hFinalConfirm
+    );
+
+    // 微信视频号「使用此素材作为封面？」气泡（初始隐藏）
+    const reusePopover = el("div", {
+      class: "ant-popover ant-popover-placement-right ant-popover-hidden",
+      w: 0,
+      h: 0,
+    });
+    const useMaterialBtn = el(
+      "button",
+      {
+        class: "ant-btn ant-btn-primary",
+        w: 90,
+        h: 32,
+        onClick() {
+          throw new Error("严禁点击「使用素材」按钮");
+        },
+      },
+      [el("span", { text: "使用素材", w: 60, h: 20 })]
+    );
+    const directEditBtn = el(
+      "button",
+      {
+        class: "ant-btn",
+        w: 90,
+        h: 32,
+        onClick() {
+          reusePopover.attrs.class = "ant-popover ant-popover-placement-right ant-popover-hidden";
+          reusePopover.rect.width = 0;
+          reusePopover.rect.height = 0;
+          hDlg.rect.width = 640;
+          hDlg.rect.height = 480;
+        },
+      },
+      [el("span", { text: "直接编辑", w: 60, h: 20 })]
+    );
+    reusePopover.append(
+      el("div", { class: "ant-popover-inner", w: 260, h: 220 }, [
+        el("div", { text: "使用此素材作为封面？", w: 200, h: 24 }),
+        directEditBtn,
+        useMaterialBtn,
+      ])
+    );
+
+    const vSlot = el(
+      "div",
+      {
+        class: "vertical-cover-wrap img-popover-wrap",
+        w: 74,
+        h: 98,
+        onClick() {
+          vDlg.rect.width = 640;
+          vDlg.rect.height = 480;
+        },
+      },
+      [vImg, el("div", { class: "cover-tips", text: "个人主页卡片3:4", w: 74, h: 24 })]
+    );
+    const hSlot = el(
+      "div",
+      {
+        class: "horizon-cover-wrap img-popover-wrap",
+        w: 128,
+        h: 98,
+        onClick() {
+          // 复现 2026-12-11 真机行为：点击 4:3 槽位先弹出「使用此素材作为封面？」气泡，不直接开弹窗
+          hSlot.attrs.class = "horizon-cover-wrap img-popover-wrap ant-popover-open";
+          reusePopover.attrs.class = "ant-popover ant-popover-placement-right";
+          reusePopover.rect.width = 280;
+          reusePopover.rect.height = 240;
+        },
+      },
+      [hImg, el("div", { class: "cover-tips", text: "分享卡片4:3", w: 128, h: 24 })]
+    );
+
+    const rootNode = el("root", {}, [
+      el("div", { class: "cover-preview-wrap", w: 445, h: 120 }, [vSlot, hSlot, vDlg, hDlg]),
+      reusePopover,
+    ]);
+    const page = makeShadowPage(rootNode);
+    const res = await sph.applySphDualCovers(page, {
+      coverPath: c34,
+      coverPathH: c43,
+      detectTimeoutMs: 0,
+      waitAfterUploadMs: 0,
+      pollTimeoutMs: 500,
+      dialogTimeoutMs: 500,
+      dialogIntervalMs: 0,
+      coverCompatImpl: {
+        resolveDualCoversForUpload: async ({ coverPath, coverPathH }) => ({
+          verticalPath: coverPath,
+          horizontalPath: coverPathH,
+          horizontalAutoGenerated: false,
+          horizontalGenWarning: "",
+        }),
+      },
+    });
+    assert.strictEqual(res.mode, "dual");
+    assert.strictEqual(res.verticalApplied, true);
+    assert.strictEqual(res.horizontalApplied, true);
+    assert.strictEqual(directEditBtn.clicked, 1, "应自动点击气泡里的「直接编辑」");
+    assert.strictEqual(useMaterialBtn.clicked || 0, 0, "不得点击「使用素材」");
+    assert.strictEqual(hCropConfirm.clicked, 1, "两步弹窗应先点裁剪「确定」");
+    assert.strictEqual(hFinalConfirm.clicked, 1, "两步弹窗应补点预览「确认」");
+    assert.deepStrictEqual(
+      uploads.map((u) => [u.dialog, path.basename(u.path)]),
+      [
+        ["v", "cover_3x4.png"],
+        ["h", "cover_4x3.png"],
+      ]
+    );
+    assert.strictEqual(vImg.src, "https://finder.video.qq.com/new-home-3x4-2.jpg");
+    assert.strictEqual(hImg.src, "https://finder.video.qq.com/new-share-4x3-2.jpg");
+  }
+
+  // 4) 兜底场景：气泡无 popover 类名（纯自定义浮层）也能命中「直接编辑」
+  {
+    const hDlg = el("div", { class: "weui-desktop-dialog", w: 0, h: 0 }, [
+      el("div", { text: "编辑分享卡片", w: 160, h: 24 }),
+    ]);
+    const editNode = el("div", {
+      class: "custom-btn",
+      text: "直接编辑",
+      w: 80,
+      h: 32,
+      onClick() {
+        tipCard.rect.width = 0;
+        tipCard.rect.height = 0;
+        hDlg.rect.width = 640;
+        hDlg.rect.height = 480;
+      },
+    });
+    const tipCard = el("div", { class: "reuse-tip-card", w: 260, h: 200 }, [
+      el("div", { text: "使用此素材作为封面？", w: 200, h: 24 }),
+      editNode,
+      el("div", { class: "custom-btn", text: "使用素材", w: 80, h: 32 }),
+    ]);
+    const rootNode = el("root", {}, [hDlg, tipCard]);
+    const page = makeShadowPage(rootNode);
+    const waitRes = await sph.waitForSphCoverDialog(page, sph.SPH_HORIZONTAL_COVER_SELECTORS, {
+      timeoutMs: 500,
+      intervalMs: 0,
+      logPrefix: "[sph][cover-h]",
+    });
+    assert.strictEqual(waitRes.ok, true);
+    assert.strictEqual(waitRes.clickedDirectEditCount, 1);
+    assert.strictEqual(editNode.clicked, 1);
+  }
+
   fs.rmSync(tmp, { recursive: true, force: true });
-  console.log("✓ applySphDualCovers 竖屏跳过 4:3 / 横屏双槽位各自上传并隔离弹窗 input");
+  console.log("✓ applySphDualCovers 竖屏跳过 4:3 / 横屏双槽位各自上传（含「使用此素材作为封面？」气泡点「直接编辑」与两步确认）");
 }
 
 function testPerPlatformCoverOverride() {
