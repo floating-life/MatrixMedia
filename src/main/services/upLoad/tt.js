@@ -947,6 +947,8 @@ export default async function (page, data, window, event) {
       event,
       urlBefore,
       isDraftMode: shouldSaveDraft,
+      excludeSuccessToasts: shouldSaveDraft ? undefined : ["上传成功", "草稿已保存"],
+      overlayOnly: !shouldSaveDraft,
       successMessage: ttAdjSummary
         ? `${ttBaseSuccessMsg}（规则调整：${ttAdjSummary}）`
         : ttBaseSuccessMsg,

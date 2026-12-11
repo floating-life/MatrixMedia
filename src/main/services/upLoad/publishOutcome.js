@@ -40,7 +40,16 @@ const SUCCESS_TOAST_TEXTS = [
 export const PLATFORM_EXCLUDED_SUCCESS_TOASTS = {
   抖音: ["上传成功", "草稿已保存"],
   快手: ["上传成功", "草稿已保存"],
+  头条: ["上传成功", "草稿已保存"],
 };
+
+/** 识别是否属于今日头条/西瓜视频发布页 */
+export function isToutiaoPlatform(platform) {
+  const pt = String(platform || "").trim();
+  if (!pt) return false;
+  const lower = pt.toLowerCase();
+  return pt.includes("头条") || lower === "tt" || lower === "toutiao";
+}
 
 /**
  * 抖音/快手发布编辑页 pathname 匹配：
@@ -102,17 +111,29 @@ export function isPublishEditPathname(pathname, strictPlatform) {
 const NON_NAVIGATED_URL_PATTERN =
   /^(?:about:blank(?:[?#].*)?|chrome-error:|chrome:|edge:|devtools:|data:|javascript:)/i;
 
+const TOUTIAO_EDIT_PATHNAME_PATTERNS = [
+  /^\/profile_v4\/xigua\/upload-video(?:\/|$)/i,
+  /^\/(?:publish|upload|post|edit)(?:\/(?:video|image|edit|create))?$/i,
+];
+
 /**
  * 判断点击发布后页面地址是否算作有效跳转：
  * - dy/ks 严格模式：排除空串、about:blank、chrome-error 等非正常页及登录页（LOGIN_URL_PATTERN），
- *   只认 http(s) 且 pathname 改变（忽略 query/hash），且新 pathname 不是发布编辑页本身；
+ *   只认 http(s) 且 pathname 改变（忽略 query/hash），且新 pathname 必须命中作品管理页白名单；
+ * - 头条（overlayOnly）：同样排除非正常页、登录页、仅 query/hash 变化及仍停留在上传编辑页，
+ *   但允许跳转到任意有效内容管理/发布成功落地页；
  * - 其他平台：沿用原 normalizeUrl 对比逻辑不变。
  */
-export function hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform) {
+export function hasPublishUrlNavigated(
+  urlBefore,
+  urlAfter,
+  strictPlatform,
+  { overlayOnly = false } = {}
+) {
   const beforeRaw = String(urlBefore || "").trim();
   const afterRaw = String(urlAfter || "").trim();
   if (!beforeRaw || !afterRaw) return false;
-  if (!strictPlatform) {
+  if (!strictPlatform && !overlayOnly) {
     return normalizeUrl(afterRaw) !== normalizeUrl(beforeRaw);
   }
   if (NON_NAVIGATED_URL_PATTERN.test(afterRaw)) return false;
@@ -134,6 +155,9 @@ export function hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform) {
   const pathAfter = extractNormalizedPathname(afterRaw);
   if (!pathBefore || !pathAfter) return false;
   if (pathAfter === pathBefore) return false;
+  if (!strictPlatform) {
+    return !TOUTIAO_EDIT_PATHNAME_PATTERNS.some((re) => re.test(pathAfter));
+  }
   if (isPublishEditPathname(pathAfter, strictPlatform)) return false;
   // 白名单：抖音/快手发布成功只会跳到作品管理页；其他跳转（扫码登录入口、首页等）一律不算成功，
   // 交给 needs_attention 人工核对（宁可多一次核对，也不假成功）
@@ -177,6 +201,9 @@ export function resolveExcludedSuccessToasts(platform, excludeSuccessToasts) {
   const strictPt = resolveStrictPublishPlatform(platform);
   if (strictPt && PLATFORM_EXCLUDED_SUCCESS_TOASTS[strictPt]) {
     return PLATFORM_EXCLUDED_SUCCESS_TOASTS[strictPt].slice();
+  }
+  if (isToutiaoPlatform(platform) && PLATFORM_EXCLUDED_SUCCESS_TOASTS.头条) {
+    return PLATFORM_EXCLUDED_SUCCESS_TOASTS.头条.slice();
   }
   return [];
 }
@@ -223,6 +250,11 @@ export async function waitForPublishSignal(
   const strictPlatform = resolveStrictPublishPlatform(
     options && options.platform
   );
+  const overlayOnly = Boolean(
+    strictPlatform ||
+      (options && options.overlayOnly) ||
+      isToutiaoPlatform(options && options.platform)
+  );
   const excludedToasts = resolveExcludedSuccessToasts(
     options && options.platform,
     options && options.excludeSuccessToasts
@@ -238,7 +270,11 @@ export async function waitForPublishSignal(
   let blockHint = "";
   for (let round = 0; round < maxRounds; round++) {
     urlAfter = readPageUrl(page);
-    if (hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform)) {
+    if (
+      hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform, {
+        overlayOnly,
+      })
+    ) {
       return {
         ok: true,
         signal: "url_changed",
@@ -248,13 +284,13 @@ export async function waitForPublishSignal(
       };
     }
     const signals = await readPageTextSignals(page);
-    // dy/ks 发布模式只在弹层/toast 文本（overlay）里识别成功提示，避免整页正文误判；
+    // dy/ks/tt 发布模式只在弹层/toast 文本（overlay）里识别成功提示，避免上传卡片「上传成功」及整页静态正文误判；
     // 其他平台维持原整页扫描行为不变。
-    const toastText = strictPlatform ? signals.overlay : signals.full;
+    const toastText = overlayOnly ? signals.overlay : signals.full;
     if (toastText) {
       for (const kw of allowedToasts) {
         if (
-          strictPlatform
+          overlayOnly
             ? containsAffirmativeToast(toastText, kw)
             : toastText.includes(kw)
         ) {
@@ -279,10 +315,15 @@ export async function waitForPublishSignal(
     }
     await delay(page, 1000);
   }
-  // 轮询最后一轮等待结束后再读一次 URL：仅对 dy/ks 发布模式生效（避免最后一秒跳作品列表被误判）；
+  // 轮询最后一轮等待结束后再读一次 URL 与弹层：对 dy/ks/tt 发布模式生效（避免最后一秒跳作品列表被误判）；
   // 其他平台（视频号等）保持 54ef50e 原行为，不因末轮跳转（如跳登录页）误判成功。
   urlAfter = readPageUrl(page);
-  if (strictPlatform && !hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform)) {
+  if (
+    overlayOnly &&
+    !hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform, {
+      overlayOnly,
+    })
+  ) {
     // 末轮再读一次弹层：最后一秒才出现的「发布成功」不漏报
     const lastSignals = await readPageTextSignals(page);
     const lastText = (lastSignals && lastSignals.overlay) || "";
@@ -293,8 +334,10 @@ export async function waitForPublishSignal(
     }
   }
   if (
-    strictPlatform &&
-    hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform)
+    overlayOnly &&
+    hasPublishUrlNavigated(urlBefore, urlAfter, strictPlatform, {
+      overlayOnly,
+    })
   ) {
     return {
       ok: true,
@@ -682,6 +725,7 @@ export async function replyPublishOutcome({
   closeWindowData,
   waitMs = PUBLISH_NAVIGATE_WAIT_MS,
   excludeSuccessToasts,
+  overlayOnly,
   abnormalMessage,
   verifyPublishOutcome,
 }) {
@@ -771,13 +815,17 @@ export async function replyPublishOutcome({
     {
       platform: data && data.pt,
       excludeSuccessToasts,
+      overlayOnly,
     }
   );
   const strictPlatform = resolveStrictPublishPlatform(data && data.pt);
+  const requireConfirmedSignal = Boolean(
+    strictPlatform || overlayOnly || isToutiaoPlatform(data && data.pt)
+  );
   const urlAfter = verdict.urlAfter;
-  // dy/ks 发布模式：读不到 URL 且无信号时不能判成功，走 publish_abnormal / needs_attention；
+  // dy/ks/tt 发布模式：读不到 URL 且无信号时不能判成功，走 publish_abnormal / needs_attention；
   // 其他平台保持原行为（读不到地址时不误报异常）。
-  const abnormal = !verdict.ok && (strictPlatform ? true : !!verdict.urlAfter);
+  const abnormal = !verdict.ok && (requireConfirmedSignal ? true : !!verdict.urlAfter);
   const excludedList = Array.isArray(verdict.excludedToasts)
     ? verdict.excludedToasts
     : [];

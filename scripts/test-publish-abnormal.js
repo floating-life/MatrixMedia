@@ -1256,6 +1256,91 @@ function createSignalPage(urls, full, overlay) {
     assert.ok(!PUBLISH_UNCONFIRMED_MESSAGE.includes("已提交智能生成"));
   }
 
+  // 10. 头条（竖屏/横屏）防假成功回归（2026-12-11 真机复现）：
+  //     头条上传卡片常驻「上传成功」、正文可能含「发布成功」引导语，
+  //     不得据此 40ms 秒关窗误判成功；只认可见弹层「发布成功」或真实离开上传页的有效跳转。
+  {
+    const ttUploadUrl = "https://mp.toutiao.com/profile_v4/xigua/upload-video";
+    const ttManageUrl = "https://mp.toutiao.com/profile_v4/manage/content/all";
+
+    // 10a. 正文含上传卡片「上传成功」或静态「发布成功」、弹层为空、未跳转 → 必须判发布异常
+    for (const fullText of [
+      "上传成功 走马灯倒转照出真凶-成片-v3.mp4 大小: 40.9MB 重新上传 删除",
+      "提示：视频发布成功后将同步展示",
+    ]) {
+      const page = createSignalPage([ttUploadUrl, ttUploadUrl], fullText, "");
+      const event = createEvent();
+      await replyPublishOutcome({
+        page,
+        data: { pt: "头条", closeWindowAfterPublish: false },
+        window: null,
+        event,
+        urlBefore: ttUploadUrl,
+        waitMs: 0,
+        successMessage: "上传成功",
+      });
+      const payload = event.calls[0].payload;
+      assert.strictEqual(payload.publishAbnormal, true, `头条正文「${fullText}」不得判假成功`);
+      assert.strictEqual(payload.needsAttention, true);
+      assert.strictEqual(payload.publishSignal, "none");
+    }
+
+    // 10b. 弹层出现被排除词「上传成功」「草稿已保存」或否定句「未发布成功」→ 仍判异常
+    for (const badOverlay of ["上传成功", "草稿已保存", "视频未发布成功"]) {
+      const page = createSignalPage([ttUploadUrl, ttUploadUrl], badOverlay, badOverlay);
+      const verdict = await waitForPublishSignal(page, ttUploadUrl, 2000, { platform: "头条" });
+      assert.strictEqual(verdict.ok, false, `头条弹层「${badOverlay}」不得判发布成功`);
+    }
+
+    // 10c. 仅 query/hash 变化或跳登录页 → 判异常
+    for (const badUrl of [
+      ttUploadUrl + "?from=1#top",
+      "https://mp.toutiao.com/auth/page/login",
+      "https://sso.toutiao.com/login",
+      "about:blank",
+    ]) {
+      const page = createSignalPage([ttUploadUrl, badUrl], "上传成功", "");
+      const verdict = await waitForPublishSignal(page, ttUploadUrl, 2000, { platform: "头条" });
+      assert.strictEqual(verdict.ok, false, `头条跳到 ${badUrl} 不得判成功`);
+    }
+
+    // 10d. 可见弹层出现「发布成功」→ 判真成功
+    {
+      const page = createSignalPage([ttUploadUrl, ttUploadUrl], "上传成功", "发布成功");
+      const event = createEvent();
+      await replyPublishOutcome({
+        page,
+        data: { pt: "头条", closeWindowAfterPublish: false },
+        window: null,
+        event,
+        urlBefore: ttUploadUrl,
+        waitMs: 0,
+        successMessage: "上传成功",
+      });
+      const payload = event.calls[0].payload;
+      assert.strictEqual(payload.publishAbnormal, undefined);
+      assert.strictEqual(payload.publishSignal, "toast:发布成功");
+    }
+
+    // 10e. 真实跳转到内容管理页 → 判真成功
+    {
+      const page = createSignalPage([ttUploadUrl, ttManageUrl], "上传成功", "");
+      const event = createEvent();
+      await replyPublishOutcome({
+        page,
+        data: { pt: "头条", closeWindowAfterPublish: false },
+        window: null,
+        event,
+        urlBefore: ttUploadUrl,
+        waitMs: 0,
+        successMessage: "上传成功",
+      });
+      const payload = event.calls[0].payload;
+      assert.strictEqual(payload.publishAbnormal, undefined);
+      assert.strictEqual(payload.publishSignal, "url_changed");
+    }
+  }
+
   console.log("test-publish-abnormal: 全部断言通过");
 })().catch((e) => {
   console.error(e);
